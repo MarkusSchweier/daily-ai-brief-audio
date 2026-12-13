@@ -8,6 +8,7 @@ re-issuing, so a half-finished run is finished by re-running the same command.
 
 from __future__ import annotations
 
+import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any
@@ -593,14 +594,24 @@ def resume(
     confirm_webhook: bool = False,
     test_run: bool = False,
     reenable_brief_expiry: bool = False,
+    state_path=None,
+    sleep_fn=time.sleep,
 ) -> None:
-    """Every check first; then WAF → sign-ups → (archive expiry, deliberately left
-    alone) → unpause LAST (D5/D6)."""
+    """WAF back → (archive expiry, deliberately left alone) → **every check** → sign-ups
+    → unpause (D5/D6).
+
+    **Sign-ups are re-opened only after the gate** (reviewer finding B3). They used to be
+    step 2, before the checks: any failing check -- including a WAFv2 eventual-consistency
+    miss on the just-recreated ACL, which ADR-0019 D2 calls out as likely -- then left
+    `SignupsPaused=false` while the deployment stayed paused. A new subscriber would
+    confirm, receive a months-old welcome edition and never hear from the brief again:
+    exactly the sign-up trap PRD §1 trap 3 / FR-6 / AC-6 exists to close. The WAF stays
+    *before* the gate, because one of the checks is "the ACL is back and associated"."""
     plan.say("RESUME — everything is verified before the schedule goes back on")
     plan.say("=" * 72)
     plan.say(f"Starting state: {live.hibernation_summary()}")
 
-    record = state.read_record()
+    record = state.read_record(state_path)
     plan.step("0. Compare with the suspend record")
     if record is None:
         plan.note("no record on file — continuing, but nothing can be compared (was this ever suspended by this tool?)")
@@ -613,10 +624,7 @@ def resume(
     plan.step("1. Bring the WAF back (recreated under the same name, new Id/ARN)")
     aws.set_stack_parameter(live.stacks[config.MANAGED_AGENT_STACK], config.WAF_PARAMETER, "true")
 
-    plan.step("2. Re-open sign-ups")
-    aws.set_stack_parameter(live.stacks[config.SUBSCRIBERS_STACK], config.SIGNUPS_PARAMETER, "false")
-
-    plan.step(f"3. The `{config.BRIEFS_EXPIRY_RULE_ID}` archive expiry")
+    plan.step(f"2. The `{config.BRIEFS_EXPIRY_RULE_ID}` archive expiry")
     if reenable_brief_expiry:
         plan.say(
             "  ! --reenable-brief-expiry given: re-enabling this rule PURGES every object under briefs/ "
@@ -630,7 +638,7 @@ def resume(
             "`--reenable-brief-expiry` once a few fresh briefs have accumulated."
         )
 
-    plan.step("4. Preflight checks (the schedule stays off until every one passes)")
+    plan.step("3. Preflight checks (sign-ups stay closed and the schedule stays off until every one passes)")
     results = run_resume_checks(
         plan,
         aws,
@@ -639,6 +647,7 @@ def resume(
         deployment_id=deployment_id,
         confirm_webhook=confirm_webhook,
         test_run=test_run,
+        sleep_fn=sleep_fn,
     )
     for result in results:
         plan.say(f"  [{result.outcome:6}] {result.name}: {result.detail}")
@@ -648,10 +657,13 @@ def resume(
         plan.say("")
         plan.say(plan.summary())
         raise ResumeRefused(
-            ("NOT unpausing" if plan.execute else "would NOT unpause (dry run)")
+            ("NOT unpausing, and sign-ups stay closed" if plan.execute else "would NOT unpause (dry run)")
             + ". Failing check(s): "
             + "; ".join(f"{result.name} ({result.outcome})" for result in blocking)
         )
+
+    plan.step("4. Re-open sign-ups (only now that every check has passed)")
+    aws.set_stack_parameter(live.stacks[config.SUBSCRIBERS_STACK], config.SIGNUPS_PARAMETER, "false")
 
     plan.step("5. Unpause the scheduled deployment (last)")
     if not live.deployment_paused:
@@ -671,6 +683,42 @@ def resume(
     plan.say(plan.summary())
 
 
+#: Bounded retries for the WAF check (reviewer finding B3). CloudFormation returns from
+#: the update before WAFv2 is necessarily consistent about an ACL recreated under a name
+#: that was just deleted -- ADR-0019 D2 names this as a real possibility. Retrying a
+#: read is safe; the alternative is refusing a resume over a timing artefact.
+WAF_CHECK_ATTEMPTS = 6
+WAF_CHECK_INTERVAL_SECONDS = 10.0
+
+
+def waf_check_with_retries(
+    plan: Plan,
+    aws: AwsOps,
+    *,
+    attempts: int = WAF_CHECK_ATTEMPTS,
+    interval_seconds: float = WAF_CHECK_INTERVAL_SECONDS,
+    sleep_fn=time.sleep,
+) -> checks.CheckResult:
+    """The ACL must exist AND be associated with the webhook stage; retried, because the
+    recreate in step 1 may not be visible yet."""
+    result = checks.waf_in_place(None, [])
+    for attempt in range(attempts):
+        web_acl = aws.web_acl()
+        resources = aws.web_acl_resources(web_acl["ARN"]) if web_acl else []
+        result = checks.waf_in_place(web_acl, resources)
+        if result.outcome == checks.PASS:
+            if attempt:
+                plan.note(f"the web ACL became visible on attempt {attempt + 1}")
+            return result
+        if attempt < attempts - 1:
+            plan.note(
+                f"{result.detail} — retrying in {interval_seconds:.0f}s "
+                f"(attempt {attempt + 1}/{attempts}; WAFv2 is eventually consistent on a reused name)"
+            )
+            sleep_fn(interval_seconds)
+    return result
+
+
 def run_resume_checks(
     plan: Plan,
     aws: AwsOps,
@@ -680,6 +728,7 @@ def run_resume_checks(
     deployment_id: str,
     confirm_webhook: bool,
     test_run: bool,
+    sleep_fn=time.sleep,
 ) -> list[checks.CheckResult]:
     """D6's gate. Re-reads the two things the steps above just changed, so the checks
     describe the state after those steps rather than the state before them.
@@ -692,10 +741,8 @@ def run_resume_checks(
 
     if plan.execute:
         stacks = {name: aws.stack_state(name) for name in live.stacks}
-        web_acl = aws.web_acl()
-        web_acl_resources = aws.web_acl_resources(web_acl["ARN"]) if web_acl else []
         results += checks.stacks_ready(stacks)
-        results.append(checks.waf_in_place(web_acl, web_acl_resources))
+        results.append(waf_check_with_retries(plan, aws, sleep_fn=sleep_fn))
     else:
         results += checks.stacks_ready(live.stacks)
         if live.web_acl is None:
@@ -735,20 +782,18 @@ def run_resume_checks(
                 f"{result.successful_fetches} successful fetch(es), {result.rejected_fetches} rejected, "
                 f"{result.declined_requests} declined request(s)."
             )
-            proven_by_test_run = result.final_stop_reason == "end_turn" and result.declined_requests == 0
-            if not proven_by_test_run:
-                results.append(
-                    checks.CheckResult(
-                        "Test run",
-                        checks.FAIL,
-                        f"ended with stop reason {result.final_stop_reason!r} and "
-                        f"{result.declined_requests} declined request(s) — investigate before resuming",
-                    )
-                )
-            else:
-                results.append(
-                    checks.CheckResult("Test run", checks.PASS, f"session {result.session_id} completed its turn")
-                )
+            if result.final_message:
+                plan.say("  The agent's final message:")
+                for line in result.final_message.strip().splitlines():
+                    plan.say(f"    | {line}")
+            test_result = checks.test_run_produced_a_brief(
+                stop_reason=result.final_stop_reason,
+                declined_requests=result.declined_requests,
+                files_written=result.files_written,
+                session_id=result.session_id,
+            )
+            proven_by_test_run = test_result.outcome == checks.PASS
+            results.append(test_result)
 
     endpoints: list[dict[str, Any]] | None
     lookup_error: str | None = None

@@ -81,6 +81,10 @@ class TestRunResult:
     successful_fetches: int = 0
     rejected_fetches: int = 0
     declined_requests: int = 0
+    #: The agent's last message, printed verbatim: the run was asked to report its outputs
+    #: and fetch results there, and it is also where a refusal or a "I could not find
+    #: anything" explains itself (reviewer finding H2).
+    final_message: str = ""
     archived: bool = False
 
 
@@ -461,7 +465,20 @@ def summarize_run(events: list[dict[str, Any]]) -> dict[str, Any]:
         "successful_fetches": successful,
         "rejected_fetches": rejected,
         "declined_requests": declined,
+        "final_message": final_agent_message(events),
     }
+
+
+def final_agent_message(events: Iterable[dict[str, Any]]) -> str:
+    """The last `agent.message` text in the stream (the run's own report)."""
+    message = ""
+    for event in events:
+        if event.get("type") != "agent.message":
+            continue
+        text = _result_text(event) or (event.get("content") if isinstance(event.get("content"), str) else "")
+        if text:
+            message = text
+    return message
 
 
 def _result_text(event: dict[str, Any]) -> str:

@@ -20,7 +20,7 @@ def _run_resume(plan: Plan, world: FakeAwsWorld, http: FakeHttpClient, **kwargs)
     aws = make_aws(plan, world)
     platform = make_platform(plan, http)
     live = commands.gather(aws, platform, deployment_id=DEPLOYMENT_ID)
-    commands.resume(plan, aws, platform, live, deployment_id=DEPLOYMENT_ID, **kwargs)
+    commands.resume(plan, aws, platform, live, deployment_id=DEPLOYMENT_ID, sleep_fn=lambda _s: None, **kwargs)
     return live
 
 

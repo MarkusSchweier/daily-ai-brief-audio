@@ -1,9 +1,10 @@
 """Reviewer-added tests for the defects found reviewing ADR-0019 / PRD suspend-resume.
 
-Every test in this file is `xfail(strict=True)`: each one FAILS against the code as it
-stands and will fail *again*, loudly, as an unexpected PASS once the defect is fixed --
-at which point the `xfail` marker should be deleted. They are deliberately written as
-the assertion the fix has to satisfy, not as a description of today's behaviour.
+Each test was written as `xfail(strict=True)` -- the assertion the fix has to satisfy,
+not a description of the behaviour at the time. **All four defects are now fixed and
+every `xfail` marker has been removed**, so these are ordinary regression tests: each one
+fails if its defect comes back. The fix is noted above each test, and the detail is in
+the docstring of the function it covers.
 
   1. the `briefs/` expiry flip does not survive botocore's own parameter validation
      against the LIVE bucket's document shape (blocking: the data-loss step never runs)
@@ -142,17 +143,9 @@ def test_a_second_suspend_does_not_overwrite_the_pre_suspension_record(tmp_path)
 # --- 3. a refused resume must not leave sign-ups open -------------------------------
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "commands.resume() re-opens sign-ups (step 2) BEFORE the preflight gate (step 4), "
-        "so any failing check -- including a WAFv2 eventual-consistency miss on the "
-        "just-recreated ACL, which ADR-0019 D2 calls out as likely -- leaves "
-        "SignupsPaused=false while the deployment stays paused. A new subscriber then "
-        "confirms, gets a months-old welcome edition, and never hears from the brief "
-        "again: the exact sign-up trap PRD §1 trap 3 / FR-6 / AC-6 exists to close."
-    ),
-)
+# FIXED (B3): sign-ups are re-opened only after the gate, directly before the unpause.
+# The WAF still comes back before the gate (one of the checks is "the ACL is associated"),
+# and that check now retries for WAFv2's eventual consistency on the reused name.
 def test_a_refused_resume_leaves_signups_paused():
     world = FakeAwsWorld(waf_parameter="false", signups_parameter="true")
     world.lifecycle["Rules"][1]["Status"] = "Disabled"
@@ -164,7 +157,7 @@ def test_a_refused_resume_leaves_signups_paused():
     live = commands.gather(aws, platform, deployment_id=DEPLOYMENT_ID)
 
     with pytest.raises(commands.ResumeRefused):
-        commands.resume(plan, aws, platform, live, deployment_id=DEPLOYMENT_ID)
+        commands.resume(plan, aws, platform, live, deployment_id=DEPLOYMENT_ID, sleep_fn=lambda _s: None)
 
     assert "/unpause" not in "".join(http.posts), "sanity: nothing was unpaused"
     assert world.stack_parameters[config.SUBSCRIBERS_STACK][config.SIGNUPS_PARAMETER] == "true", (
@@ -175,16 +168,8 @@ def test_a_refused_resume_leaves_signups_paused():
 # --- 4. a test run that produced no brief must not count as proof -------------------
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "run_resume_checks() derives `proven_by_test_run` from the stop reason and the "
-        "declined count only; `files_written` is printed but never asserted. A run that "
-        "ends `end_turn` having written nothing (research gave up, the skill is missing "
-        "from the image, ...) therefore PASSES the Test run check and also satisfies the "
-        "webhook check, and resume unpauses a pipeline that cannot produce a brief."
-    ),
-)
+# FIXED (H2): the Test run check asserts the artifacts — today's dated brief plus
+# listening-script.txt, candidates.json and source-usage.json — not just the stop reason.
 def test_a_test_run_without_a_brief_file_blocks_the_resume(monkeypatch):
     world = FakeAwsWorld(waf_parameter="false", signups_parameter="true")
     world.lifecycle["Rules"][1]["Status"] = "Disabled"
@@ -210,7 +195,8 @@ def test_a_test_run_without_a_brief_file_blocks_the_resume(monkeypatch):
     )
 
     results = commands.run_resume_checks(
-        plan, aws, platform, live, deployment_id=DEPLOYMENT_ID, confirm_webhook=False, test_run=True
+        plan, aws, platform, live, deployment_id=DEPLOYMENT_ID, confirm_webhook=False, test_run=True,
+        sleep_fn=lambda _s: None,
     )
     by_name = {result.name: result for result in results}
     assert by_name["Test run"].blocks_resume, "a run that wrote no brief is not proof that the pipeline works"

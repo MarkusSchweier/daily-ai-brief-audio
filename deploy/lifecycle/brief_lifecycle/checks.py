@@ -240,6 +240,51 @@ def archive_reachable(
     return CheckResult("Brief archive", PASS, f"{count} archived edition(s) reachable, most recent {keys[-1]}")
 
 
+#: What a complete no-delivery run must have written, per the production prompt's own
+#: output contract (steps 2-3: today's dated brief plus these three).
+REQUIRED_TEST_RUN_ARTIFACTS = ("listening-script.txt", "candidates.json", "source-usage.json")
+BRIEF_FILENAME_MARKER = "AI Brief - "
+
+
+def test_run_produced_a_brief(
+    *, stop_reason: str, declined_requests: int, files_written: list[str], session_id: str
+) -> CheckResult:
+    """Did the `--test-run` actually prove the pipeline works? (reviewer finding H2)
+
+    Stop reason and declined count are necessary but nowhere near sufficient: a run can
+    end `end_turn` having written nothing at all -- research gave up, the skill is missing
+    from a rebuilt image, the workspace was not writable -- and the earlier version of this
+    check would have called that proof, then also used it to satisfy the webhook check and
+    unpause a pipeline that cannot produce a brief. So the artifacts are what is asserted:
+    today's dated brief file AND all three of the skill's other outputs."""
+    problems: list[str] = []
+    if stop_reason != "end_turn":
+        problems.append(f"stop reason {stop_reason!r} (expected 'end_turn')")
+    if declined_requests:
+        problems.append(f"{declined_requests} declined request(s)")
+
+    written = list(files_written or [])
+    if not any(BRIEF_FILENAME_MARKER in path for path in written):
+        problems.append("no `AI Brief - <date>.md` was written")
+    missing = [name for name in REQUIRED_TEST_RUN_ARTIFACTS if not any(path.endswith(name) for path in written)]
+    if missing:
+        problems.append("missing " + ", ".join(missing))
+
+    if problems:
+        return CheckResult(
+            "Test run",
+            FAIL,
+            f"session {session_id} is not proof the pipeline works: "
+            + "; ".join(problems)
+            + f". Files written: {', '.join(written) or 'none'}",
+        )
+    return CheckResult(
+        "Test run",
+        PASS,
+        f"session {session_id} completed its turn and wrote all four outputs ({len(written)} file(s))",
+    )
+
+
 def no_session_in_flight(in_flight: list[str]) -> CheckResult:
     if in_flight:
         return CheckResult("Sessions", FAIL, f"session(s) still in flight: {', '.join(in_flight)}")
