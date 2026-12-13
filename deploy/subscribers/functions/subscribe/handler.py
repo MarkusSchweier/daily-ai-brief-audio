@@ -62,6 +62,34 @@ _MISSING_NAME_BODY = render_page(
     "First and last name are required",
     "<p>Please go back and fill in both fields, then try again.</p>",
 )
+# The hibernation state (docs/adr/0019 D3, PRD suspend-resume.md FR-6/AC-6): while the
+# brief is paused, a sign-up would otherwise land a pending row and an instant welcome
+# edition that is weeks old, followed by months of silence. 503 is the honest answer.
+_PAUSED_BODY = render_page(
+    "Sign-ups paused",
+    "The daily AI brief is paused right now",
+    "<p>New sign-ups are closed while the brief is on hold, so we haven't signed you up "
+    "and haven't sent you anything. Please try again once it resumes.</p>"
+    "<p>Existing subscribers: your unsubscribe and feedback links keep working as "
+    "normal.</p>",
+)
+
+# Set from the `SignupsPaused` CloudFormation parameter via CDK (see
+# deploy/subscribers/brief_subscribers/stack.py). Read per invocation rather than at
+# import time so the value is a plain, testable function of the environment.
+SIGNUPS_PAUSED_ENV_VAR = "SIGNUPS_PAUSED"
+
+
+def signups_paused() -> bool:
+    """True when the `SIGNUPS_PAUSED` environment variable says sign-ups are paused.
+
+    The value arrives as the CloudFormation parameter's literal string ("true"/"false"),
+    and `bool("false")` is `True` -- so the false spellings are honored explicitly and
+    anything unrecognized is treated as NOT paused (fail-open on purpose: the normal,
+    overwhelmingly common state is "running", and an unreadable value must never take
+    the public sign-up form down silently).
+    """
+    return os.environ.get(SIGNUPS_PAUSED_ENV_VAR, "").strip().lower() in ("true", "1", "yes", "on")
 
 
 def _parse_body(event: dict[str, Any]) -> dict[str, Any]:
@@ -124,12 +152,24 @@ def _send_confirmation_email(ses_client, email: str, first_name: str, token: str
 
 
 def handler(event: dict[str, Any], context: Any) -> dict[str, Any]:
+    # Paused check FIRST, before the table resource or the SES client is even
+    # constructed (ADR-0019 D3): no `get_table()`, no token, no `put_item`, no send.
+    if signups_paused():
+        logger.info("SUBSCRIBE_PAUSED")
+        return build_response(503, _PAUSED_BODY)
     table = get_table()
     ses_client = boto3.client("ses", region_name=SES_REGION)
     return _handle(event, table, ses_client)
 
 
 def _handle(event: dict[str, Any], table, ses_client) -> dict[str, Any]:
+    # Repeated here, not only in `handler()`: `_handle` is the seam the tests (and any
+    # future caller) use, and "paused writes nothing" must hold for every entry point,
+    # not just the one that happens to check first.
+    if signups_paused():
+        logger.info("SUBSCRIBE_PAUSED")
+        return build_response(503, _PAUSED_BODY)
+
     payload = _parse_body(event)
 
     # Honeypot: a bot-filled hidden field. Silently succeed, do nothing (FR-5, AC-14).

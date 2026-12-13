@@ -73,6 +73,24 @@ class BriefSubscribersStack(Stack):
         # blocks the send) -- see deploy/feedback/README.md's wiring section.
         self.feedback_base_url = self.node.try_get_context("feedbackBaseUrl")
 
+        # Hibernation switch (docs/adr/0019 D1/D3): a CloudFormation PARAMETER, so the
+        # state is auditable with `describe-stacks` and flipping it is an
+        # `update-stack --use-previous-template` that builds no asset. Default "false"
+        # == today's live state, so introducing it is a no-op deployment. It reaches
+        # ONLY the subscribe Lambda (below) -- confirm, unsubscribe and the feedback
+        # form keep working unchanged in both states (PRD suspend-resume.md FR-6/AC-7).
+        self.signups_paused_param = cdk.CfnParameter(
+            self,
+            "SignupsPaused",
+            type="String",
+            allowed_values=["true", "false"],
+            default="false",
+            description=(
+                "Whether POST /subscribe answers 503 with a 'currently paused' page instead of "
+                "signing anyone up (ADR-0019). Confirm, unsubscribe and feedback are unaffected."
+            ),
+        )
+
         self.table = self._build_table()
         self.common_layer = self._build_common_layer()
 
@@ -218,6 +236,11 @@ class BriefSubscribersStack(Stack):
             role=role,
             **self._base_function_kwargs("subscribe"),
         )
+        # The paused-state switch, wired to the parameter's Ref -- only this function
+        # gets it (ADR-0019 D3). The handler's behaviour ships here, deployed and
+        # dormant, which is what makes the later toggle a parameter-only update with no
+        # asset build.
+        fn.add_environment("SIGNUPS_PAUSED", self.signups_paused_param.value_as_string)
         return fn
 
     def _build_welcome_send_function(self) -> _lambda.Function:
