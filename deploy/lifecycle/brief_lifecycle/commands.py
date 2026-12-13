@@ -459,7 +459,7 @@ def verify_live_deployment_identity(
         names = ", ".join(f"{o.get('id')} ({o.get('name')})" for o in others)
         raise SuspendAborted(
             f"another scheduled deployment with upcoming runs exists besides {deployment_id}: {names}. "
-            "Suspending would leave it firing. Archive it, or point deployment.json's `_live_deployment_id` "
+            "Acting on the wrong one would leave the other firing. Archive it, or point deployment.json's `_live_deployment_id` "
             "at the right one, and re-run."
         )
 
@@ -467,7 +467,7 @@ def verify_live_deployment_identity(
     if not upcoming and not already_paused:
         raise SuspendAborted(
             f"deployment {deployment_id} is {deployment.get('status')!r} but reports no upcoming runs — "
-            "it is not firing, so `_live_deployment_id` may be stale. Verify it before suspending."
+            "it is not firing, so `_live_deployment_id` may be stale. Verify it first."
         )
     plan.note(
         f"{deployment_id} is the only live deployment with upcoming runs "
@@ -623,8 +623,8 @@ def resume(
     state_path=None,
     sleep_fn=time.sleep,
 ) -> None:
-    """WAF back → (archive expiry, deliberately left alone) → **every check** → sign-ups
-    → unpause (D5/D6).
+    """WAF back → (archive expiry, deliberately left alone) → **every check** → unpause →
+    sign-ups (D5/D6).
 
     **Sign-ups are re-opened only after the gate** (reviewer finding B3). They used to be
     step 2, before the checks: any failing check -- including a WAFv2 eventual-consistency
@@ -632,7 +632,10 @@ def resume(
     `SignupsPaused=false` while the deployment stayed paused. A new subscriber would
     confirm, receive a months-old welcome edition and never hear from the brief again:
     exactly the sign-up trap PRD §1 trap 3 / FR-6 / AC-6 exists to close. The WAF stays
-    *before* the gate, because one of the checks is "the ACL is back and associated"."""
+    *before* the gate, because one of the checks is "the ACL is back and associated".
+
+    Sign-ups come last, after the unpause is proven: if any step fails, the form is still
+    closed, and a running brief with a closed form harms nobody."""
     plan.say("RESUME — everything is verified before the schedule goes back on")
     plan.say("=" * 72)
     plan.say(f"Starting state: {live.hibernation_summary()}")
@@ -646,6 +649,13 @@ def resume(
         differences = state.compare(record, live.as_record_input())
         for difference in differences or ["no differences in the compared fields"]:
             plan.note(difference)
+
+    # The same identity proof `suspend` uses: a stale `_live_deployment_id` must not
+    # unpause a superseded deployment next to the real one.
+    try:
+        verify_live_deployment_identity(plan, platform, live, deployment_id=deployment_id)
+    except SuspendAborted as exc:
+        raise ResumeRefused(f"nothing was changed: {exc}") from exc
 
     plan.step("1. Bring the WAF back (recreated under the same name, new Id/ARN)")
     aws.set_stack_parameter(live.stacks[config.MANAGED_AGENT_STACK], config.WAF_PARAMETER, "true")
@@ -688,10 +698,7 @@ def resume(
             + "; ".join(f"{result.name} ({result.outcome})" for result in blocking)
         )
 
-    plan.step("4. Re-open sign-ups (only now that every check has passed)")
-    aws.set_stack_parameter(live.stacks[config.SUBSCRIBERS_STACK], config.SIGNUPS_PARAMETER, "false")
-
-    plan.step("5. Unpause the scheduled deployment (last)")
+    plan.step("4. Unpause the scheduled deployment (only now that every check has passed)")
     if not live.deployment_paused:
         plan.note(f"deployment {deployment_id} is already active — nothing to do")
     else:
@@ -703,7 +710,15 @@ def resume(
         plan.say("")
         plan.say(f"Deployment status now: {refreshed.get('status')}")
         plan.say(f"Next runs (UTC): {', '.join(upcoming[:3]) if upcoming else 'none reported yet'}")
+        if (refreshed.get("status") or "").lower() != "active":
+            raise ResumeRefused(
+                f"deployment {deployment_id} still reports status {refreshed.get('status')!r} after the unpause "
+                "call, so no brief would go out. Sign-ups stay closed. Check the Console and re-run."
+            )
         plan.say("Confirm that next run time is what you expect. Missed weekdays are not backfilled.")
+
+    plan.step("5. Re-open sign-ups (last, once the schedule is proven active)")
+    aws.set_stack_parameter(live.stacks[config.SUBSCRIBERS_STACK], config.SIGNUPS_PARAMETER, "false")
 
     plan.say("")
     plan.say(plan.summary())

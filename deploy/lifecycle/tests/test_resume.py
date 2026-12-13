@@ -44,15 +44,15 @@ def test_dry_run_makes_zero_mutating_calls(capsys):
 # --- order: unpause LAST ----------------------------------------------------------
 
 
-def test_unpause_is_the_last_action():
+def test_order_is_waf_then_unpause_then_signups():
     world = _suspended_world()
     plan = Plan(execute=True)
     _run_resume(plan, world, FakeHttpClient(paused=True))
 
     descriptions = [action.description for action in plan.actions]
     assert f"{config.WAF_PARAMETER}=true" in descriptions[0]
-    assert f"{config.SIGNUPS_PARAMETER}=false" in descriptions[1]
-    assert "unpause" in descriptions[-1]
+    assert "unpause" in descriptions[1]
+    assert f"{config.SIGNUPS_PARAMETER}=false" in descriptions[-1]
 
 
 def test_nothing_is_unpaused_while_a_check_fails():

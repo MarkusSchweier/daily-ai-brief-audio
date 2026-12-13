@@ -44,8 +44,34 @@ def test_signups_reopen_only_after_every_check_has_passed():
     signups_index = next(i for i, d in enumerate(descriptions) if config.SIGNUPS_PARAMETER in d)
     unpause_index = next(i for i, d in enumerate(descriptions) if "unpause" in d)
 
-    assert waf_index < signups_index < unpause_index
-    assert signups_index == len(descriptions) - 2, "sign-ups are re-opened directly before the unpause"
+    assert waf_index < unpause_index < signups_index
+    assert signups_index == len(descriptions) - 1, "sign-ups are the last action of all"
+
+
+@pytest.mark.parametrize("failure", ["raises", "does not take"])
+def test_a_failed_unpause_leaves_signups_closed(failure, monkeypatch):
+    world = _suspended_world()
+
+    def _unpause(self, deployment_id):
+        if failure == "raises":
+            raise TimeoutError("platform unavailable")
+
+    monkeypatch.setattr(commands.PlatformOps, "unpause", _unpause)
+    with pytest.raises((TimeoutError, commands.ResumeRefused)):
+        _resume(world, FakeHttpClient(paused=True))
+
+    assert world.stack_parameters[config.SUBSCRIBERS_STACK][config.SIGNUPS_PARAMETER] == "true"
+
+
+def test_resume_refuses_a_stale_deployment_id_before_changing_anything(monkeypatch):
+    world = _suspended_world()
+    other = {"id": "depl_REAL", "name": "real", "schedule": {"upcoming_runs_at": ["2026-12-14T05:07:00Z"]}}
+    monkeypatch.setattr(commands.PlatformOps, "live_deployments", lambda self: [other])
+    with pytest.raises(commands.ResumeRefused, match="depl_REAL"):
+        _resume(world, FakeHttpClient(paused=True))
+
+    assert world.stack_parameters[config.MANAGED_AGENT_STACK][config.WAF_PARAMETER] == "false"
+    assert world.stack_parameters[config.SUBSCRIBERS_STACK][config.SIGNUPS_PARAMETER] == "true"
 
 
 @pytest.mark.parametrize(

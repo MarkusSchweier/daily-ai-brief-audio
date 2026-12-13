@@ -372,14 +372,12 @@ class AwsOps:
         could make `resume` report the WAF missing and refuse, or make `status` lie."""
         wafv2 = self.client("wafv2")
         marker: str | None = None
-        seen = 0
         while True:
             kwargs: dict[str, Any] = {"Scope": config.WEB_ACL_SCOPE, "Limit": 100}
             if marker:
                 kwargs["NextMarker"] = marker
             response = wafv2.list_web_acls(**kwargs)
             page = response.get("WebACLs", [])
-            seen += len(page)
             for acl in page:
                 if acl.get("Name") == config.WEB_ACL_NAME:
                     return acl

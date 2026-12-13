@@ -171,8 +171,9 @@ cd deploy/lifecycle
 .venv/bin/python brief.py resume --execute --test-run         # recommended
 ```
 
-Order: WAF back → sign-ups re-opened → (archive expiry deliberately left **disabled**) → **every
-check** → unpause **last**.
+Order: deployment identity → WAF back → (archive expiry deliberately left **disabled**) → **every
+check** → unpause → sign-ups re-opened **last**, once the deployment reports `active`. Whatever fails
+on the way, the sign-up form is still closed.
 
 `resume` refuses to unpause — and says which check failed — unless all of these pass:
 

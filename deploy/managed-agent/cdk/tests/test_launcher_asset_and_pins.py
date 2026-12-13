@@ -27,7 +27,7 @@ _PIN_RE = re.compile(r"^(?P<name>[A-Za-z0-9._-]+)==(?P<version>[A-Za-z0-9._+!-]+
 _DIRECT = {"anthropic", "standardwebhooks", "boto3", "botocore", "aws-lambda-powertools"}
 
 # The closure read from the DEPLOYED `daily-brief-agent-launcher` zip's `*.dist-info`
-# directories on 2026-12-13 (24 distributions), PLUS the three deliberate security bumps
+# directories on 2026-12-13 (25 distributions), PLUS the three deliberate security bumps
 # made on the security review of this branch (certifi, anyio, urllib3 -- see
 # requirements.txt's header). Normalized to PEP-503 names.
 _SECURITY_BUMPS = {"certifi": "2026.10.18", "anyio": "4.14.2", "urllib3": "2.8.0"}

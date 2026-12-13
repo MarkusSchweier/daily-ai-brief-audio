@@ -86,7 +86,7 @@ Loaded alongside the global operating manual (`~/.claude/CLAUDE.md`). Keep this 
 - `deploy/lifecycle/` — the hibernation tool (ADR-0019): `brief.py status | suspend | resume |
   prune-images`, **dry-run by default**, `--execute` to act. Suspend pauses the Platform deployment,
   removes the WAF (`WebhookWafEnabled=false`), pauses sign-ups (`SignupsPaused=true`) and disables
-  the `briefs/` expiry; resume verifies everything first and unpauses last. Its `README.md` is the
+  the `briefs/` expiry; resume verifies everything first, then unpauses, then re-opens sign-ups. Its `README.md` is the
   runbook (aged-out checklist, per-step rollback, least-privilege IAM). Run from
   `deploy/lifecycle/` with its own venv: `.venv/bin/python brief.py status`,
   `.venv/bin/python -m pytest -q`.

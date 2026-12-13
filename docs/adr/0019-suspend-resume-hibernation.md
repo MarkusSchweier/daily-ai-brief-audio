@@ -157,8 +157,9 @@ non-CDK bucket, and belongs to none of them. Commands: `status`, `suspend`, `res
   re-issuing; a half-finished suspend is finished by re-running the same command.
 - **Ordered so a partial failure is safe.** Suspend: account check → **pause the Platform deployment
   first** → confirm no session is in flight → `SignupsPaused=true` → disable the `briefs/` rule →
-  `WebhookWafEnabled=false` last. Resume reverses it and **unpauses last**, only after every D6
-  check passes. The invariant is that the scheduled run is off before protection is removed, and
+  `WebhookWafEnabled=false` last. Resume brings the WAF back, runs every D6 check, **unpauses**,
+  proves the schedule is active, and re-opens sign-ups **last**: whatever fails on the way, the form
+  is still closed. The invariant is that the scheduled run is off before protection is removed, and
   back on only after everything it depends on is verified.
 - **Live ids come from the repo, not from flags.** The deployment id is read from
   `deployment.json`'s `_live_deployment_id` (`depl_01WXFPPJfy5JaQju9LUtXrcH` today), which is
