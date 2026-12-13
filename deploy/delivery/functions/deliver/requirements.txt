@@ -9,4 +9,12 @@
 # boto3/botocore are NOT listed here -- both are already present in the AWS Lambda
 # Python runtime (matching every other function in this repo, e.g.
 # deploy/eval/functions/read/ has no requirements.txt at all for the same reason).
-markdown>=3.7,<4.0
+# PINNED (docs/adr/0019 D7 #2, PRD suspend-resume.md FR-10): was `>=3.7,<4.0`, so any
+# future `cdk deploy` would rebuild the asset against whatever 3.x PyPI serves that day
+# and silently change deployed code. 3.10.2 is the version actually running — read from
+# the DEPLOYED artifact (`aws lambda get-function --function-name
+# brief-delivery-deliver` → `Code.Location` → the bundled `markdown-3.10.2.dist-info`,
+# verified 2026-12-13), not from a fresh resolve. derive_html()'s byte-for-byte
+# regression evidence (see delivery_core.derive_html) was established on this line of
+# markdown with no extensions, which is a second reason not to let it float.
+markdown==3.10.2

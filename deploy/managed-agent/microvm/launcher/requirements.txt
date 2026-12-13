@@ -1,6 +1,36 @@
-# Webhook signature verification (client.beta.webhooks.unwrap, used in launcher.py's
-# verify_signature()) needs the `standardwebhooks` package importable -- the SDK does
-# a plain `from standardwebhooks import Webhook` inside a try/except ImportError
+# Launcher Lambda dependencies — FULLY PINNED to the versions actually deployed
+# today (docs/adr/0019 D7 #2, PRD suspend-resume.md FR-10/R4).
+#
+# WHY PINNED: these were version FLOORS (`anthropic>=0.116.0`, `boto3>=1.34.0`,
+# `aws-lambda-powertools>=3.0`). Because the asset is rebuilt by `pip install` on
+# every synth, any future `cdk deploy` — including one that only flips a hibernation
+# parameter, or a resume a year from now — would ship whatever PyPI serves that day
+# into the ONE Lambda that authenticates the webhook. That is a code change nobody
+# made, in the component whose failure mode is "every webhook delivery is rejected as
+# unverifiable" (see verify_signature()'s fail-closed guard, and the 2026-07-03
+# incident below).
+#
+# WHERE THESE NUMBERS COME FROM: the DEPLOYED artifact, not a fresh resolve —
+# `aws lambda get-function --function-name daily-brief-agent-launcher`, download
+# `Code.Location`, and read the bundled `*.dist-info` versions (verified 2026-12-13;
+# all 24 entries below matched the live zip exactly). A fresh `pip install` would have
+# pinned today's PyPI instead, which is the opposite of the point.
+#
+# HOW TO UPDATE: change a pin deliberately, redeploy, and re-derive the closure from
+# the new deployed artifact the same way. Do not regenerate it with `pip freeze` on a
+# dev machine (that would bake in host-platform and dev-only packages).
+#
+# DIRECT dependencies — what launcher.py and shared/ actually import:
+#   anthropic              webhook signature verification (client.beta.webhooks.unwrap)
+#   standardwebhooks       the module that SDK call needs importable (see below)
+#   boto3 / botocore       `lambda-microvms` RunMicrovm + secretsmanager
+#   aws-lambda-powertools  DynamoDB-backed webhook idempotency (docs/adr/0010)
+# Everything else in this file is their transitive closure, pinned for reproducibility.
+#
+# --- Direct ------------------------------------------------------------------------
+#
+# `standardwebhooks` (direct): the Anthropic SDK does a plain
+# `from standardwebhooks import Webhook` inside a try/except ImportError
 # (anthropic/resources/beta/webhooks.py); there is no extras-marker check, just
 # whether the module is present. CONFIRMED LIVE BUG (2026-07-03), multi-part:
 # (1) `anthropic[webhooks]>=0.69` let pip resolve down to 0.99.0, which predates
@@ -14,15 +44,15 @@
 # verify_signature()'s broad except and (correctly, per its fail-closed design)
 # reported as a signature failure -- masking the real cause each time.
 #
-# Fix: keep `anthropic` bare here (no `[webhooks]` extra, since the extra's only
-# purpose -- pulling in standardwebhooks -- can't be satisfied under
-# --only-binary=:all:) and list `standardwebhooks` as its own line below.
+# Fix (unchanged by the pinning): keep `anthropic` bare here (no `[webhooks]` extra,
+# since the extra's only purpose -- pulling in standardwebhooks -- can't be satisfied
+# under --only-binary=:all:) and list `standardwebhooks` as its own line below.
 # _LocalPipBundling installs it in a second, unlocked pip pass (no --platform/
 # --only-binary flags) -- safe because it is pure Python with no compiled
 # extensions, so a sdist build on any host platform produces files that run
 # identically on the Lambda's Linux/aarch64 runtime.
-anthropic>=0.116.0
-standardwebhooks>=1.0.1,<2
+anthropic==0.116.0
+standardwebhooks==1.0.1
 
 # boto3/botocore for the `lambda-microvms` RunMicrovm client (shared/microvm_client.py)
 # and `secretsmanager` (launcher.py's _get_secret). NOTE: `lambda-microvms` is a
@@ -31,17 +61,36 @@ standardwebhooks>=1.0.1,<2
 # boto3.client('lambda-microvms')"`), you will need the vendored/updated
 # boto3+botocore wheels AWS's reference implementation ships
 # (src/functions/wheels/ in aws-samples/sample-lambda-microvm-claude-managed-agents)
-# — pin those instead of this line. Left as a plain version floor here because
-# CDK's `_lambda.Code.from_asset()` bundling behavior for vendored wheels needs
-# to be decided at build/deploy time (see deploy/managed-agent/README.md), not
-# hard-coded at synth time.
-boto3>=1.34.0
-botocore>=1.34.0
+# — pin those instead of these lines. The pins below are the versions that are live
+# and known to expose `lambda-microvms` (confirmed by the pipeline running on them).
+boto3==1.43.41
+botocore==1.43.41
 
 # DynamoDB-backed webhook idempotency (docs/adr/0010-restore-webhook-idempotency.md),
 # restoring the reference implementation's dedup-by-event_id guard around
-# _launch_and_dispatch. Unlike standardwebhooks above, this and its transitives
-# (jmespath, typing_extensions) are pure wheels — confirmed to resolve under this
-# stack's --only-binary=:all: platform lock, so it goes through the normal LOCKED
-# pip pass, not the unlocked-second-pass carve-out.
-aws-lambda-powertools>=3.0
+# _launch_and_dispatch. Unlike standardwebhooks above, this and its transitives are
+# pure wheels — confirmed to resolve under this stack's --only-binary=:all: platform
+# lock, so it goes through the normal LOCKED pip pass, not the unlocked second pass.
+aws-lambda-powertools==3.31.0
+
+# --- Transitive closure (do not edit by hand; re-derive from the deployed zip) -------
+annotated-types==0.7.0
+anyio==4.14.1
+certifi==2026.6.17
+distro==1.9.0
+docstring-parser==0.18.0
+h11==0.16.0
+httpcore==1.0.9
+httpx==0.28.1
+idna==3.18
+jiter==0.16.0
+jmespath==1.1.0
+pydantic==2.13.4
+pydantic-core==2.46.4
+python-dateutil==2.9.0.post0
+s3transfer==0.19.0
+six==1.17.0
+sniffio==1.3.1
+typing-extensions==4.16.0
+typing-inspection==0.4.2
+urllib3==2.7.0

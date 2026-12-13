@@ -52,6 +52,23 @@ from constructs import Construct
 
 LAUNCHER_DIR = Path(__file__).resolve().parent.parent.parent / "microvm" / "launcher"
 
+# What must NOT end up in the launcher's deployment package. Verified 2026-12-13 by
+# downloading the live `daily-brief-agent-launcher` zip: it ships `tests/`,
+# `requirements-dev.txt`, a stale `.coverage` file and `__pycache__/` — dev artifacts,
+# never imported by the handler, and (for `.coverage`/`__pycache__`) machine-dependent,
+# so they make the asset hash depend on whether someone ran the test suite before
+# synthesizing (ADR-0019 D7 #2's "a redeploy must not change code nobody changed").
+# `requirements.txt` is excluded too: pip has already consumed it by this point.
+LAUNCHER_ASSET_EXCLUDES = (
+    "requirements.txt",
+    "requirements-dev.txt",
+    "tests",
+    ".coverage",
+    ".pytest_cache",
+    "__pycache__",
+    "*.pyc",
+)
+
 # The launcher has third-party deps (anthropic, boto3/botocore — see
 # deploy/managed-agent/microvm/launcher/requirements.txt) that must be installed
 # alongside the source before zipping. CDK's standard pattern for this is asset
@@ -116,6 +133,14 @@ class _LocalPipBundling:
                         pip, "install", "-q",
                         *[arg for line in locked_lines for arg in (line,)],
                         "-t", output_dir,
+                        # No host-Python bytecode in the package: pip byte-compiles
+                        # top-level modules (six.py, typing_extensions.py) into a
+                        # `__pycache__` tagged with the BUILD HOST's interpreter
+                        # (cpython-314 here), which the Lambda's python3.13 runtime
+                        # ignores anyway — but which makes the OUTPUT asset hash depend
+                        # on the operator's local Python version. Verified in a real
+                        # synth on 2026-12-13 (ADR-0019 D7 #2).
+                        "--no-compile",
                         "--platform", "manylinux2014_aarch64",
                         "--implementation", "cp",
                         "--python-version", "3.13",
@@ -126,7 +151,7 @@ class _LocalPipBundling:
                 )
             if unlocked_pkgs:
                 subprocess.run(
-                    [pip, "install", "-q", "--no-deps", "-t", output_dir, *unlocked_pkgs],
+                    [pip, "install", "-q", "--no-deps", "--no-compile", "-t", output_dir, *unlocked_pkgs],
                     check=True,
                 )
         except subprocess.CalledProcessError:
@@ -135,17 +160,35 @@ class _LocalPipBundling:
             LAUNCHER_DIR,
             output_dir,
             dirs_exist_ok=True,
-            ignore=shutil.ignore_patterns("requirements.txt", "__pycache__", "*.pyc"),
+            ignore=shutil.ignore_patterns(*LAUNCHER_ASSET_EXCLUDES),
         )
         return True
 
+
+# The Docker fallback must produce the SAME file set as _LocalPipBundling above — with
+# `asset_hash_type=OUTPUT` a difference would show up as a spurious asset change (and,
+# worse, as dev artifacts in the deployed package). `exclude=` on `Code.from_asset()`
+# cannot do this job: with Docker bundling CDK mounts the source directory itself, so
+# the excludes only affect a SOURCE-type hash, not the bundling input. Hence an explicit
+# cleanup in the container command.
+_LAUNCHER_DOCKER_CLEANUP = " && ".join(
+    [
+        f"rm -rf /asset-output/{name}"
+        for name in ("requirements.txt", "requirements-dev.txt", "tests", ".coverage", ".pytest_cache")
+    ]
+    + [
+        "find /asset-output -name '__pycache__' -type d -prune -exec rm -rf {} +",
+        "find /asset-output -name '*.pyc' -delete",
+    ]
+)
 
 _LAUNCHER_BUNDLING = BundlingOptions(
     image=DockerImage.from_registry("public.ecr.aws/sam/build-python3.13:latest"),
     command=[
         "bash",
         "-c",
-        "pip install -r requirements.txt -t /asset-output && cp -au . /asset-output",
+        "pip install --no-compile -r requirements.txt -t /asset-output && cp -au . /asset-output && "
+        + _LAUNCHER_DOCKER_CLEANUP,
     ],
     local=_LocalPipBundling(),
 )
@@ -713,7 +756,12 @@ class ManagedAgentSandboxStack(Stack):
             # was a real, live-observed bug -- OUTPUT hashing makes it structurally
             # impossible to repeat.
             code=_lambda.Code.from_asset(
-                str(LAUNCHER_DIR), bundling=_LAUNCHER_BUNDLING, asset_hash_type=AssetHashType.OUTPUT
+                str(LAUNCHER_DIR),
+                bundling=_LAUNCHER_BUNDLING,
+                asset_hash_type=AssetHashType.OUTPUT,
+                # Belt and braces next to the bundling-side excludes above: harmless
+                # with OUTPUT hashing, correct if the hash type ever changes back.
+                exclude=list(LAUNCHER_ASSET_EXCLUDES),
             ),
             timeout=Duration.seconds(30),
             # The launcher imports the anthropic SDK (+ pydantic/httpx) for webhook
