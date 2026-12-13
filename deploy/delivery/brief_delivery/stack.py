@@ -139,6 +139,15 @@ class _LocalPipBundling:
                         "--python-version", "3.13",
                         "--abi", "cp313",
                         "--only-binary=:all:",
+                        # No host-Python bytecode in the package (ADR-0019 D7 #2).
+                        # MEASURED 2026-12-13: the deployed `brief-delivery-deliver` zip
+                        # and a fresh local build differed in exactly 33 files, all of
+                        # them `markdown/**/__pycache__/*.cpython-314.pyc` -- bytecode
+                        # pip compiled with the BUILD HOST's interpreter, useless to the
+                        # python3.13 runtime, and enough on its own to change the OUTPUT
+                        # asset hash from one machine to the next. Every .py and
+                        # dist-info file was byte-identical.
+                        "--no-compile",
                     ],
                     check=True,
                 )
@@ -148,7 +157,9 @@ class _LocalPipBundling:
             self._handler_dir,
             output_dir,
             dirs_exist_ok=True,
-            ignore=shutil.ignore_patterns("requirements.txt", "__pycache__", "*.pyc"),
+            ignore=shutil.ignore_patterns(
+                "requirements.txt", "__pycache__", "*.pyc", ".pytest_cache", ".venv", "venv", ".DS_Store"
+            ),
         )
         return True
 
@@ -165,7 +176,10 @@ def _bundled_function_code(handler_dir: Path) -> _lambda.Code:
         command=[
             "bash",
             "-c",
-            "pip install -r requirements.txt -t /asset-output && cp -au . /asset-output",
+            "pip install --no-compile -r requirements.txt -t /asset-output && cp -au . /asset-output "
+            "&& rm -rf /asset-output/requirements.txt "
+            "&& find /asset-output -name '__pycache__' -type d -prune -exec rm -rf {} + "
+            "&& find /asset-output -name '*.pyc' -delete",
         ],
         local=_LocalPipBundling(handler_dir),
     )
