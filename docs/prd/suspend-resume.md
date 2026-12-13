@@ -146,8 +146,10 @@ skill, delivery contract, agent definition or email template · no new monitorin
   redirect — **its URL must stay valid**. Haiku 5.5 retirement: not sooner than 2027-10-07.
 - **Lifecycle rules are imperative, not CDK** (`deploy/managed-agent/README.md` step 2) — one call
   replaces the entire configuration, hence FR-5.
-- **AWS account `740353583786`, us-east-1** — confirm the active account before any mutation. SES
-  stays in the sandbox; unchanged by suspension.
+- **AWS account `740353583786`, us-east-1** — confirm the active account before any mutation. SES is
+  unchanged by suspension. *(Correction, 2026-12-13: this line said "SES stays in the sandbox".
+  Production access is enabled — `ProductionAccessEnabled: true`, 50,000/day, enforcement HEALTHY.
+  Either way it is unaffected by hibernation.)*
 - **Touched:** `deploy/managed-agent/cdk/` (WAF parameter, `cdk.json`, pinned deps),
   `deploy/managed-agent/deployment.json` (pause bookkeeping), `deploy/subscribers/` (paused state +
   site copy), the bucket's lifecycle configuration, a new operator tool. **Untouched:**

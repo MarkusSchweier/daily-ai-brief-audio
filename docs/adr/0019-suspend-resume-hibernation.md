@@ -289,8 +289,13 @@ happens.
   v32 may fall below a future CLI's minimum, so a resume that needs a real `cdk deploy` could
   require a re-bootstrap first; ACM certificates for `briefing.`/`feedback.mschweier.com` renew
   automatically **only** while their DNS validation records and the domain registration survive —
-  domain or DNS lapse is the one failure this design cannot absorb; and SES remains in the sandbox,
-  so the still-open production-access request does not get resolved by waiting.
+  domain or DNS lapse is the one failure this design cannot absorb. *(Correction, 2026-12-13: this
+  list originally ended "and SES remains in the sandbox, so the still-open production-access request
+  does not get resolved by waiting." **SES production access is in fact enabled** — verified with
+  `aws sesv2 get-account`: `ProductionAccessEnabled: true`, 50,000 sends/day, 14/s, enforcement
+  HEALTHY. There is no open request, and SES is not an age-out item at all; a pause does not affect
+  it. `CLAUDE.md` and `deploy/subscribers/README.md` carried the same stale claim and are
+  corrected.)*
 - **Rollback of each step is the inverse command, and each is cheap.** The Platform pause is undone
   by `/unpause`. The parameters are undone by the opposite `update-stack`, with the caveat that the
   WAF comes back as a new ACL id and its metric history does not (D2). The lifecycle rule is undone
