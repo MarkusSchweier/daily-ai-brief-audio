@@ -182,7 +182,14 @@ class FeedbackStack(Stack):
             runtime=_lambda.Runtime.PYTHON_3_13,
             architecture=_lambda.Architecture.ARM_64,
             handler="handler.handler",
-            code=_lambda.Code.from_asset(str(FUNCTIONS_DIR / "submit")),
+            # `exclude` matters here (ADR-0019 D7 #2): the live `brief-feedback-submit`
+            # package was verified on 2026-12-13 to contain a `__pycache__/` directory,
+            # i.e. whoever last synthesized had run the test suite first. That makes the
+            # asset hash depend on machine-local bytecode — a redeploy then changes code
+            # nobody changed. Mirrors deploy/subscribers' identical exclusion.
+            code=_lambda.Code.from_asset(
+                str(FUNCTIONS_DIR / "submit"), exclude=["__pycache__", "*.pyc", ".pytest_cache"]
+            ),
             timeout=Duration.seconds(10),
             memory_size=128,
             environment={

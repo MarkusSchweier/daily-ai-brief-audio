@@ -2,11 +2,38 @@
 
 The current active PRD for this project:
 
-@web-fetch-source-urls.md
+@suspend-resume.md
 
 ---
 
-Status: **DEPLOYED 2026-10-17; AC-10 pending.** The source-URL block and a `web_fetch` content cap went live as production agent v4 (scheduled deployment `depl_01WXFPPJfy5JaQju9LUtXrcH`), and AC-10 is judged over the first three production runs, starting Mon 2026-10-19 06:07 Europe/Berlin. A bounded production fix, not an epic.
+Status: **DRAFT — prepared, not executed (2026-12-13).** The owner asked to **suspend** the Daily AI
+Brief: keep code and data so it can be restarted at any time with essentially one deploy action, and
+bring infrastructure cost to nearly zero apart from stored data. He asked for this to be
+**PREPARED** — executing the suspension on live systems is a **separate owner go**. Today the
+pipeline is healthy (45/45 weekday sends since 2026-10-12, 0 failures, 4 confirmed subscribers, next
+run Mon 2026-12-14 06:07 Europe/Berlin) and costs ~$18/month AWS (WAF $10.00, Secrets Manager $2.00,
+microVM ~$2.66) plus ~$14/month Claude Platform. **Approved shape: hibernate, do not tear down** —
+pause the scheduled deployment, remove the WAF via a stack parameter, stop the archive's 90-day
+expiry, put the public sign-up form into a friendly "currently paused" state (unsubscribe and
+feedback links in old emails keep working), with one command each for `status`, `suspend` and
+`resume`, **dry run by default**; `resume` verifies prerequisites before unpausing and can run one
+no-delivery test run first. Deleting the 12 superseded microVM image versions is a **separate,
+explicitly confirmed, irreversible** step. Expected after suspension: **secrets $2.00 + image storage
+~$0.07** (pruned; ~$0.96 otherwise) before tax, no Platform run cost. Three traps are closed as part
+of the work: the `expire-briefs-90-days` rule that would erase the archive, a plain `cdk deploy`
+re-granting the microVM its old delivery IAM (the flag is not in the committed `cdk.json`), and the
+sign-up form welcoming new readers with an old edition. **Non-goals:** no teardown of stacks,
+domains, secrets or data; no migration of secrets to another store (the $2/month residual is
+accepted); no automatic email to subscribers. Open owner decisions: pruning the 12 old images;
+whether to tell the 4 subscribers; whether the WAF should return on resume (default: yes).
+Requirements, ACs, risks and rollout are in `suspend-resume.md`, imported above; the mechanism
+decision is `docs/adr/0019-suspend-resume-hibernation.md`.
+
+---
+
+### Previous fix — `web-fetch-source-urls.md` (DEPLOYED 2026-10-17; AC-10 pending)
+
+Status: **COMPLETE (2026-12-13) — deployed 2026-10-17, AC-10 met.** The source-URL block and a `web_fetch` content cap went live as production agent v4 (scheduled deployment `depl_01WXFPPJfy5JaQju9LUtXrcH`). AC-10 is met: the first three production runs (2026-10-19/20/21) fetched 17, 14 and 14 of the listed curated URLs with zero `url_not_in_prior_context` rejections of a listed URL, each delivering 5 sends / 0 failures; the 2026-12-11 spot-check still shows 66 fetches and a clean send. A bounded production fix, not an epic. Its §9.5 follow-ups (refusal alert, harness retry, Platform cost in run records) remain open.
 Anthropic's 2026-10-16 change means `web_fetch` can only retrieve a URL that already appeared in the
 conversation (user message, client-side tool result, or an earlier `web_search`/`web_fetch` result) —
 and the agent reading `sources.md` with its built-in file/shell tools does **not** count. Production

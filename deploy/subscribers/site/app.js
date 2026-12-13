@@ -47,10 +47,28 @@
         website: honeypot
       })
     })
-      .then(function () {
-        // The API intentionally returns the same neutral response whether or not the
+      .then(function (response) {
+        // Sign-ups paused while the brief is hibernating (ADR-0019 D3): the API stored
+        // nothing and emailed nobody, so saying "check your inbox" would be a lie.
+        if (response.status === 503) {
+          setStatus(
+            "The daily AI brief is paused right now, so sign-ups are closed. You have not been signed up — please try again once it resumes.",
+            "error"
+          );
+          return;
+        }
+        if (!response.ok) {
+          // Any other non-2xx: the submission did not go through. Deliberately generic —
+          // this branch must never reveal anything about the address (PRD
+          // public-subscriptions AC-9/AC-14 enumeration-neutrality), and the only 4xx the
+          // API returns is about the form fields themselves, which this form already
+          // validates client-side.
+          setStatus("Something went wrong submitting the form. Please try again shortly.", "error");
+          return;
+        }
+        // The API intentionally returns the same neutral 200 whether or not the
         // address was new, already pending, or already confirmed (see PRD AC-9). Show
-        // one consistent message rather than branching on response body/status detail.
+        // one consistent message rather than branching on response body detail.
         setStatus(
           "Almost there — if that address is new to us, check your inbox for a confirmation email."
         );

@@ -90,6 +90,15 @@ If you don't yet have the ACM cert (see DNS section below), omit `certificateArn
 still deploys cleanly and the site is reachable at the CloudFront default domain in the
 meantime, per ADR-0001 ("attaching DNS is a manual runbook step").
 
+### CloudFormation parameters (not context)
+
+| Parameter | Default | Effect |
+|---|---|---|
+| `SignupsPaused` | `"false"` (= today's live state) | `"true"` makes `POST /subscribe` answer **503** with a "currently paused" page before any table, SES or token work — no row stored, no email sent — and `site/app.js` shows the paused copy instead of "check your inbox". Confirm, unsubscribe, welcome-send and the feedback form are unaffected, and no resource is deleted. Flip it with `deploy/lifecycle/brief.py`, never by hand, and **never** pass it on a `cdk deploy` (the CLI preserves an already-set value — that is what keeps an unrelated deploy from re-opening sign-ups while the brief is paused). |
+
+This is the hibernation switch of ADR-0019; the runbook is
+[`deploy/lifecycle/README.md`](../lifecycle/README.md).
+
 ## Deploy
 
 ```bash
@@ -114,8 +123,10 @@ below:
 
 ## Manual steps this stack does NOT do
 
-This sandbox does not have DNS access for `mschweier.com`, and the PRD explicitly keeps SES in
-the sandbox for this epic — both are called out here rather than guessed at.
+This sandbox does not have DNS access for `mschweier.com` — called out here rather than guessed
+at. (The second manual step this section originally listed, requesting SES production access, is
+**done**: verified 2026-12-13, `ProductionAccessEnabled: true`, 50,000 sends/day, enforcement
+status HEALTHY. See step 4 below for what that changed.)
 
 ### 1. Point the site's config at the real API URL
 
@@ -159,18 +170,25 @@ Verify: `aws iam get-user-policy --user-name cowork-polly-tts --policy-name cowo
 Until this is done, the site is reachable at the CloudFront default domain
 (`DistributionDomainName` output) and that is sufficient for the sandbox validation loop.
 
-### 4. Verify test-recipient addresses in SES (sandbox constraint)
+### 4. ~~Verify test-recipient addresses in SES (sandbox constraint)~~ — DONE: production access granted
 
-Per the PRD, SES stays in the sandbox for this epic — no production access request. Every
-address used as a stand-in "subscriber" during testing must be individually verified first:
+**This step is historical.** SES **production access is enabled** for this account — verified
+2026-12-13:
 
 ```bash
-aws sesv2 create-email-identity --email-identity your-test-address@example.com --region us-east-1
+aws sesv2 get-account --region us-east-1 \
+  --query "{Prod:ProductionAccessEnabled,Quota:SendQuota,Enforcement:EnforcementStatus}"
+# {"Prod": true, "Quota": {"Max24HourSend": 50000.0, "MaxSendRate": 14.0, ...}, "Enforcement": "HEALTHY"}
 ```
 
-Then click the verification link SES emails to that address. `aibriefing@mschweier.com` itself
-needs **no separate verification** — it's a sub-address of the already-DKIM-verified
-`mschweier.com` domain identity (ADR-0002); the sandbox only gates the *recipient*.
+So an arbitrary recipient address no longer has to be verified first, and the fan-out is no longer
+capped at the sandbox's 200/day. `aibriefing@mschweier.com` still needs **no separate
+verification** — it's a sub-address of the DKIM-verified `mschweier.com` domain identity (ADR-0002).
+
+While the account was still in the sandbox, every stand-in "subscriber" address had to be verified
+individually with `aws sesv2 create-email-identity --email-identity <address>` followed by the
+emailed confirmation link; that is what the paragraph above used to say, and it is kept here only so
+older PRDs and ADRs that reference "the sandbox constraint" still read sensibly.
 
 ### 5. Wire `audio_email.py`'s new env vars into the scheduled task
 

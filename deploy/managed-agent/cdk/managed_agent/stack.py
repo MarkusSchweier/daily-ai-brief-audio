@@ -52,6 +52,32 @@ from constructs import Construct
 
 LAUNCHER_DIR = Path(__file__).resolve().parent.parent.parent / "microvm" / "launcher"
 
+# What must NOT end up in the launcher's deployment package. Verified 2026-12-13 by
+# downloading the live `daily-brief-agent-launcher` zip: it ships `tests/`,
+# `requirements-dev.txt`, a stale `.coverage` file and `__pycache__/` — dev artifacts,
+# never imported by the handler, and (for `.coverage`/`__pycache__`) machine-dependent,
+# so they make the asset hash depend on whether someone ran the test suite before
+# synthesizing (ADR-0019 D7 #2's "a redeploy must not change code nobody changed").
+# `requirements.txt` is excluded too: pip has already consumed it by this point.
+#
+# `.venv` is in the list for a reason that bit during this very change: the README tells
+# you to run the launcher's unit tests with `cd ../microvm/launcher && python3 -m venv
+# .venv`, i.e. INSIDE the asset directory. Doing so changed the asset hash (a ~40 MB
+# virtualenv was being copied into the Lambda package), which is the exact
+# "a redeploy changes code nobody changed" failure this list exists to prevent.
+LAUNCHER_ASSET_EXCLUDES = (
+    "requirements.txt",
+    "requirements-dev.txt",
+    "tests",
+    ".coverage",
+    ".pytest_cache",
+    ".venv",
+    "venv",
+    ".DS_Store",
+    "__pycache__",
+    "*.pyc",
+)
+
 # The launcher has third-party deps (anthropic, boto3/botocore — see
 # deploy/managed-agent/microvm/launcher/requirements.txt) that must be installed
 # alongside the source before zipping. CDK's standard pattern for this is asset
@@ -116,6 +142,14 @@ class _LocalPipBundling:
                         pip, "install", "-q",
                         *[arg for line in locked_lines for arg in (line,)],
                         "-t", output_dir,
+                        # No host-Python bytecode in the package: pip byte-compiles
+                        # top-level modules (six.py, typing_extensions.py) into a
+                        # `__pycache__` tagged with the BUILD HOST's interpreter
+                        # (cpython-314 here), which the Lambda's python3.13 runtime
+                        # ignores anyway — but which makes the OUTPUT asset hash depend
+                        # on the operator's local Python version. Verified in a real
+                        # synth on 2026-12-13 (ADR-0019 D7 #2).
+                        "--no-compile",
                         "--platform", "manylinux2014_aarch64",
                         "--implementation", "cp",
                         "--python-version", "3.13",
@@ -126,7 +160,7 @@ class _LocalPipBundling:
                 )
             if unlocked_pkgs:
                 subprocess.run(
-                    [pip, "install", "-q", "--no-deps", "-t", output_dir, *unlocked_pkgs],
+                    [pip, "install", "-q", "--no-deps", "--no-compile", "-t", output_dir, *unlocked_pkgs],
                     check=True,
                 )
         except subprocess.CalledProcessError:
@@ -135,17 +169,44 @@ class _LocalPipBundling:
             LAUNCHER_DIR,
             output_dir,
             dirs_exist_ok=True,
-            ignore=shutil.ignore_patterns("requirements.txt", "__pycache__", "*.pyc"),
+            ignore=shutil.ignore_patterns(*LAUNCHER_ASSET_EXCLUDES),
         )
         return True
 
+
+# The Docker fallback must produce the SAME file set as _LocalPipBundling above — with
+# `asset_hash_type=OUTPUT` a difference would show up as a spurious asset change (and,
+# worse, as dev artifacts in the deployed package). `exclude=` on `Code.from_asset()`
+# cannot do this job: with Docker bundling CDK mounts the source directory itself, so
+# the excludes only affect a SOURCE-type hash, not the bundling input. Hence an explicit
+# cleanup in the container command.
+_LAUNCHER_DOCKER_CLEANUP = " && ".join(
+    [
+        f"rm -rf /asset-output/{name}"
+        for name in (
+            "requirements.txt",
+            "requirements-dev.txt",
+            "tests",
+            ".coverage",
+            ".pytest_cache",
+            ".venv",
+            "venv",
+            ".DS_Store",
+        )
+    ]
+    + [
+        "find /asset-output -name '__pycache__' -type d -prune -exec rm -rf {} +",
+        "find /asset-output -name '*.pyc' -delete",
+    ]
+)
 
 _LAUNCHER_BUNDLING = BundlingOptions(
     image=DockerImage.from_registry("public.ecr.aws/sam/build-python3.13:latest"),
     command=[
         "bash",
         "-c",
-        "pip install -r requirements.txt -t /asset-output && cp -au . /asset-output",
+        "pip install --no-compile -r requirements.txt -t /asset-output && cp -au . /asset-output && "
+        + _LAUNCHER_DOCKER_CLEANUP,
     ],
     local=_LocalPipBundling(),
 )
@@ -170,6 +231,61 @@ SENDER = "aibriefing@mschweier.com"
 # once the account id + region suffix are appended.
 DEFAULT_PROJECT_NAME = "daily-brief-agent"
 DEFAULT_IMAGE_IDENTIFIER = "claude-daily-brief-worker"
+
+# --- Webhook stage throttling (ADR-0019 Consequences, the WAF-removal mitigation) ----
+#
+# The WAF in front of /webhook can be switched off for hibernation
+# (`WebhookWafEnabled=false`, ADR-0019 D1/D2), which removes the per-IP rate limit
+# (100 requests / 5 min). Without a stage throttle the stage inherits the ACCOUNT
+# default of 10,000 rps, so an unauthenticated flood -- still rejected by the
+# launcher's fail-closed HMAC check, so not a compromise -- would bill Lambda
+# invocations, API Gateway requests and access-log ingestion without bound.
+#
+# These values are deliberately modest but cannot touch the legitimate traffic: the
+# real load is ONE `session.status_run_started` delivery per weekday run, plus
+# Anthropic's own retries of that single delivery (which ADR-0010's DynamoDB
+# idempotency guard dedupes anyway). 5 requests/second sustained with a burst of 10
+# is three orders of magnitude above one-per-weekday and still absorbs any
+# plausible retry/replay burst in a single second, while capping a flood at ~5
+# invocations/second instead of 10,000. It is a TOTAL-rate cap, not per-source --
+# explicitly not a substitute for the WAF's per-IP rule (ADR-0019), just a floor
+# that does not disappear with the WAF.
+WEBHOOK_STAGE_THROTTLE_RATE_LIMIT = 5
+WEBHOOK_STAGE_THROTTLE_BURST_LIMIT = 10
+
+
+def _context_flag(raw: object, *, name: str = "flag") -> bool:
+    """Interpret a CDK context value as a boolean flag — strictly.
+
+    Context reaches this stack two ways and they do NOT agree on types: `cdk.json`'s
+    `"deliveryDecoupled": true` arrives as a real Python `bool`, while
+    `-c deliveryDecoupled=false` on the CLI arrives as the STRING `"false"` -- and
+    `bool("false")` is `True`. A bare `bool(...)` therefore reads an explicit
+    command-line `=false` as ON, which for the `deliveryDecoupled` flag means "silently
+    ignore the operator's request to restore the delivery grants" (ADR-0019 D7).
+
+    ONLY `true`/`false` (as a bool, or as a string in any case) are accepted. A typo
+    (`-c deliveryDecoupled=flase`, `=yes`, `=1`, or an empty `-c deliveryDecoupled=`)
+    raises at synth time rather than being guessed at: this flag decides whether the
+    production microVM role carries AWS delivery IAM, and the two wrong guesses are
+    "silently keep the grants" and "silently strip the grants mid-rollback". Reviewer
+    finding; the earlier version accepted `yes`/`0`/`off`/`""` and fell back to Python
+    truthiness for everything else."""
+    if isinstance(raw, bool):
+        return raw
+    if raw is None:
+        return False
+    if isinstance(raw, str):
+        normalized = raw.strip().lower()
+        if normalized == "true":
+            return True
+        if normalized == "false":
+            return False
+    raise ValueError(
+        f"context value {name}={raw!r} is not a boolean: pass exactly `true` or `false` "
+        f"(e.g. `-c {name}=false`). Refusing to guess, because this flag controls whether "
+        "MicroVmExecutionRole carries AWS delivery permissions (ADR-0015 FR-1 / ADR-0019 D7)."
+    )
 
 # AWS-managed network connector ARN templates (confirmed against the reference
 # implementation's shared/constants.py — these are fixed AWS-owned ARNs per region,
@@ -204,6 +320,29 @@ class ManagedAgentSandboxStack(Stack):
         # before the feedback stack exists or before this context is supplied -- no
         # grant, no env var, when unset (see _build_microvm_execution_role() below).
         self.feedback_token_secret_arn = self.node.try_get_context("feedbackTokenSecretArn")
+
+        # Hibernation switch (ADR-0019 D1/D2): a CloudFormation PARAMETER, not CDK
+        # context, so the state is visible in `describe-stacks` and so flipping it is an
+        # `update-stack --use-previous-template` that builds no asset and needs neither
+        # Node nor pip. Default "true" == today's live state, so introducing it is a
+        # no-op deployment.
+        self.webhook_waf_enabled_param = cdk.CfnParameter(
+            self,
+            "WebhookWafEnabled",
+            type="String",
+            allowed_values=["true", "false"],
+            default="true",
+            description=(
+                "Whether the webhook API's WAF web ACL (and its stage association) exists. "
+                "Set to 'false' to hibernate the pipeline cheaply (ADR-0019); the launcher's "
+                "HMAC signature check and the webhook stage throttle remain in force either way."
+            ),
+        )
+        self.webhook_waf_enabled_condition = cdk.CfnCondition(
+            self,
+            "WebhookWafEnabledCondition",
+            expression=cdk.Fn.condition_equals(self.webhook_waf_enabled_param.value_as_string, "true"),
+        )
 
         self.environment_key_secret = self._build_environment_key_secret()
         self.signing_secret = self._build_signing_secret()
@@ -437,7 +576,13 @@ class ManagedAgentSandboxStack(Stack):
         # delivery_client.py and the image rebuild (deploying the strip while audio_email.py
         # is still the live entrypoint would break the send — it would have no delivery
         # IAM). Scoped verbatim to deploy/iam-policy.json + ADR-0005.
-        if not bool(self.node.try_get_context("deliveryDecoupled")):
+        # NOTE on reading the flag: `cdk.json` now commits `"deliveryDecoupled": true`
+        # (ADR-0019 D7 #1), so the DEFAULT synth is stripped and a plain
+        # `cdk deploy ManagedAgentSandboxStack` can no longer silently re-grant delivery
+        # IAM. Restoring the old grants (the documented ADR-0015 rollback) is an explicit
+        # `-c deliveryDecoupled=false` -- which arrives as the string "false", hence
+        # `_context_flag()` rather than `bool()` (see that helper's docstring).
+        if not _context_flag(self.node.try_get_context("deliveryDecoupled"), name="deliveryDecoupled"):
             # Sid "PollySynthesis" (Resource "*" — Polly synthesis tasks have no
             # resource-level ARN to scope to; identical to the live cowork-polly-tts policy).
             role.add_to_policy(
@@ -646,7 +791,12 @@ class ManagedAgentSandboxStack(Stack):
             # was a real, live-observed bug -- OUTPUT hashing makes it structurally
             # impossible to repeat.
             code=_lambda.Code.from_asset(
-                str(LAUNCHER_DIR), bundling=_LAUNCHER_BUNDLING, asset_hash_type=AssetHashType.OUTPUT
+                str(LAUNCHER_DIR),
+                bundling=_LAUNCHER_BUNDLING,
+                asset_hash_type=AssetHashType.OUTPUT,
+                # Belt and braces next to the bundling-side excludes above: harmless
+                # with OUTPUT hashing, correct if the hash type ever changes back.
+                exclude=list(LAUNCHER_ASSET_EXCLUDES),
             ),
             timeout=Duration.seconds(30),
             # The launcher imports the anthropic SDK (+ pydantic/httpx) for webhook
@@ -691,6 +841,11 @@ class ManagedAgentSandboxStack(Stack):
             deploy_options=apigw.StageOptions(
                 stage_name="prod",
                 tracing_enabled=True,
+                # Stage-level total-rate cap -- see WEBHOOK_STAGE_THROTTLE_* above for
+                # why these numbers and why this is not a WAF substitute. Unlike the
+                # WAF it is free and does NOT disappear when WebhookWafEnabled=false.
+                throttling_rate_limit=WEBHOOK_STAGE_THROTTLE_RATE_LIMIT,
+                throttling_burst_limit=WEBHOOK_STAGE_THROTTLE_BURST_LIMIT,
                 access_log_destination=apigw.LogGroupLogDestination(access_log_group),
                 access_log_format=apigw.AccessLogFormat.json_with_standard_fields(
                     caller=True,
@@ -723,7 +878,14 @@ class ManagedAgentSandboxStack(Stack):
         """Mirrors the reference implementation's WebACL: AWS managed rule groups +
         a per-IP rate limit on the webhook path. This is defense-in-depth, not
         authentication — the launcher's HMAC signature check remains the only thing that
-        proves a request genuinely came from Anthropic."""
+        proves a request genuinely came from Anthropic.
+
+        Both resources carry the SAME `WebhookWafEnabledCondition` (ADR-0019 D2): the
+        association references `web_acl.attr_arn`, and CloudFormation forbids an
+        unconditioned resource referencing a conditioned one, so they cannot be split.
+        `WebhookWafEnabled=false` therefore deletes the ACL *and* its association; a
+        later `true` RECREATES the ACL under the same name with a new Id/ARN (the WAF
+        metric history does not carry over — see the ADR)."""
         web_acl = wafv2.CfnWebACL(
             self,
             "WebhookWebACL",
@@ -770,7 +932,9 @@ class ManagedAgentSandboxStack(Stack):
             ],
         )
 
-        wafv2.CfnWebACLAssociation(
+        web_acl.cfn_options.condition = self.webhook_waf_enabled_condition
+
+        association = wafv2.CfnWebACLAssociation(
             self,
             "WebhookWebACLAssociation",
             resource_arn=(
@@ -779,6 +943,7 @@ class ManagedAgentSandboxStack(Stack):
             ),
             web_acl_arn=web_acl.attr_arn,
         )
+        association.cfn_options.condition = self.webhook_waf_enabled_condition
         return web_acl
 
     @staticmethod

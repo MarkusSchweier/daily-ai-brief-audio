@@ -132,12 +132,29 @@ Polly → SES → S3 archive, ~16 minutes) after redeploying.
 | `anthropicEnvironmentId` | The Claude self_hosted environment id (`env_...`) created in step 3 below. Required for the launcher to reference the right environment; a placeholder is fine for `cdk synth`, but a real deploy needs the real id. | empty placeholder |
 | `microvmImageIdentifier` | Name of the microVM image built in step 5. Resolved to a full ARN (`arn:aws:lambda:<region>:<account>:microvm-image:<name>`) inside the stack. | `claude-daily-brief-worker` |
 | `feedbackTokenSecretArn` | The `deploy/feedback/` stack's `FeedbackTokenSecretArn` output (docs/prd/reader-feedback.md, ADR-0011/ADR-0012). Optional and backward-compatible: when supplied, `MicroVmExecutionRole` gains a `ReadFeedbackTokenSecret` statement scoped to exactly that ARN; when absent, no grant is added and the stack still synths/deploys cleanly (e.g. before the feedback stack exists). Deploy `deploy/feedback/` first, populate its secret, then re-deploy this stack with this context value — see `deploy/feedback/README.md`'s wiring section. | unset — no grant added |
+| `deliveryDecoupled` | **Committed as `true` in `cdk.json`** (ADR-0019 D7): `MicroVmExecutionRole` carries no AWS delivery IAM (ADR-0015 FR-1), so a plain `cdk deploy` can no longer silently re-grant Polly/S3/SES/DynamoDB. Pass `-c deliveryDecoupled=false` **only** for the documented ADR-0015 rollback, together with re-pointing the scheduled deployment at the in-VM `audio_email.py` prompt. | `true` (from `cdk.json`) |
 
 Pass via `-c key=value` on any `cdk` command, e.g.:
 
 ```bash
 cdk deploy -c anthropicEnvironmentId=env_abc123
 ```
+
+### CloudFormation parameters (not context)
+
+| Parameter | Default | Effect |
+|---|---|---|
+| `WebhookWafEnabled` | `"true"` (= today's live state) | `"false"` deletes the WAF web ACL **and** its stage association — the hibernation state. Flip it with `deploy/lifecycle/brief.py`, never by hand, and **never** pass it on a `cdk deploy`: the CLI preserves an already-set value, which is what keeps an unrelated deploy from un-hibernating the pipeline. See [`../lifecycle/README.md`](../lifecycle/README.md). |
+
+The webhook stage also carries a 5 rps / burst 10 throttle, which does **not** disappear with the
+WAF — it is what bounds a flood's invocation bill while the ACL is gone (ADR-0019).
+
+## Suspending the pipeline
+
+To stop the daily brief cheaply and restart it later, use the hibernation tool and its runbook:
+[`deploy/lifecycle/README.md`](../lifecycle/README.md) (`brief.py status | suspend | resume`, dry
+run by default). It pauses the scheduled deployment via the Platform API rather than editing the
+schedule here, and nothing in this directory needs to change.
 
 ## Deploy
 

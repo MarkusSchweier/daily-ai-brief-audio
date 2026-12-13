@@ -26,6 +26,17 @@ Context parameters (pass via `-c key=value` or set in cdk.json `context`):
     does not build or push the image.
   - `projectName` (optional) — lower-case resource-name prefix. Defaults to
     "daily-brief-managed-agent".
+  - `deliveryDecoupled` — committed as `true` in cdk.json (ADR-0019 D7): the microVM
+    execution role carries NO AWS delivery IAM (ADR-0015 FR-1). Pass
+    `-c deliveryDecoupled=false` ONLY to perform the documented ADR-0015 rollback
+    (re-granting Polly/S3/SES/DynamoDB to the microVM, alongside re-pointing the
+    scheduled deployment at the in-VM `audio_email.py` prompt).
+
+CloudFormation parameters (NOT context — see docs/adr/0019 D1; flip with
+`aws cloudformation update-stack --use-previous-template`, or via
+`deploy/lifecycle/brief.py`):
+  - `WebhookWafEnabled` ("true"/"false", default "true") — whether the webhook WAF web
+    ACL and its stage association exist. "false" is the hibernation state.
 """
 
 import os

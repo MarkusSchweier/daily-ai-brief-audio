@@ -1,10 +1,12 @@
 # PRD: Put the curated source URLs in the user message (restore `web_fetch`)
 
-- Status: **Deployed 2026-10-17 — AC-10 pending.** The owner approved the solution and authorized
-  the full build → test → evaluate → deploy cycle (including the production cut-over) on
-  2026-10-17. The cycle is complete except AC-10, which is judged on the first three production runs
-  (2026-10-19 to 10-21). The outcome is in §9; two deviations from the approved plan are recorded
-  there (the production agent is v4, and the block carries two rules beyond FR-4).
+- Status: **COMPLETE — deployed 2026-10-17, AC-10 met on the first three production runs
+  (2026-10-19 to 10-21).** The owner approved the solution and authorized the full build → test →
+  evaluate → deploy cycle (including the production cut-over) on 2026-10-17. Every acceptance
+  criterion is met; the outcome is in §9, with two deviations from the approved plan recorded there
+  (the production agent is v4, and the block carries two rules beyond FR-4) and the AC-10 evidence in
+  §9.4. The follow-ups in §9.5 (the refusal alert, the harness retry, Platform cost in run records)
+  remain open and are not part of this PRD.
 - Author: product-manager (Claude) · Date: 2026-10-17
 - Linked ADRs: ADR-0018 (accepted 2026-10-17, amended post-evaluation). It touches the prompt layer
   of ADR-0006's scheduled deployment and the candidate/eval mechanism of ADR-0014/0016; none of
@@ -376,7 +378,7 @@ seen in a feed and not fetched in any run.
 | AC-7 cut-over | **Met, with a deviation.** One active scheduled deployment, schedule and environment unchanged, predecessor archived, first run Mon 2026-10-19 06:07 Europe/Berlin. It pins agent v4, not v3 (§9.3 #1). |
 | AC-8 rollback | **Met.** Agent v3 remains available, so rollback is a deployment recreate plus an archive. |
 | AC-9 scope containment | **Met, with one exception.** The skill, `deploy/delivery/` and the environments are unchanged. The production agent gained v4 (§9.3 #1). |
-| AC-10 first three production runs | **Pending**, for 2026-10-19 to 10-21. |
+| AC-10 first three production runs | **Met.** 2026-10-19 / 10-20 / 10-21 (sessions `sesn_012ZPs3iWSiVnV2Y2cWU5Cws`, `sesn_014SrhbGyaCYYgoxix8o6VWn`, `sesn_01ESVHFbStquJuEqHwkgwxwi`): **17, 14 and 14** successful fetches of URLs listed in the block (24, 25 and 27 successful fetches in total), **zero** `url_not_in_prior_context` rejections of a listed URL, and each brief delivered as usual (`sent_count` 5, `failed_count` 0, 4 subscriber sends, archive ok). The single prior-context rejection across the three runs was an **unlisted** AP News article URL on 10-19 — the documented, expected behaviour for a URL the agent had not already seen. Each run ended with stop reason `end_turn`; no declined request. Re-verified from the session event logs 2026-12-13. |
 
 ### 9.5 Residual risk and follow-ups
 
@@ -386,9 +388,14 @@ it names. Today the only detection is the owner noticing a missing confirmation 
 
 **Follow-ups**
 
-1. **AC-10.** For each of the first three production runs, check the session log for non-zero
-   curated successful fetches, no rejections of block URLs, and a normal delivery. Then spot-check
-   the fetch counts weekly for two weeks (§8 metrics).
+1. ~~**AC-10.**~~ **DONE (2026-12-13).** The first three production runs (2026-10-19/20/21) each
+   showed non-zero curated fetches (17 / 14 / 14), no rejection of any listed URL, and a normal
+   delivery — see §9.4. The weekly spot-check that followed it is also satisfied: the 2026-12-11
+   production run (`sesn_01Hj8bCWxJ9ZUQZdLcB6TbiS`) made 66 `web_fetch` calls and still delivered
+   5 sends / 0 failures, so fetching has held for eight weeks. **Note for whoever reads the usage
+   counters instead of the event log:** `usage.server_tool_use.web_fetch_requests` reads `0` on
+   these self-hosted sessions even when the event log shows dozens of successful fetches — count
+   `agent.tool_use` events with `name == "web_fetch"`, as §1's table did, not that field.
 2. **Refusal alert.** Add a "no send by 06:45" alert or an automatic re-run. Not built.
 3. **Harness retry.** The eval harness's session polling has no retry for transient network errors.
    Two local connection resets aborted runs on 2026-10-17.

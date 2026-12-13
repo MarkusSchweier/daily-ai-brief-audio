@@ -83,6 +83,13 @@ Loaded alongside the global operating manual (`~/.claude/CLAUDE.md`). Keep this 
   eval records are archived at `docs/notes/brief-eval-records-export-2026-07-08.json` and the code
   remains in git history. Historical references to `deploy/eval/` in ADRs/PRDs and code comments
   are intentional provenance notes.)*
+- `deploy/lifecycle/` — the hibernation tool (ADR-0019): `brief.py status | suspend | resume |
+  prune-images`, **dry-run by default**, `--execute` to act. Suspend pauses the Platform deployment,
+  removes the WAF (`WebhookWafEnabled=false`), pauses sign-ups (`SignupsPaused=true`) and disables
+  the `briefs/` expiry; resume verifies everything first, then unpauses, then re-opens sign-ups. Its `README.md` is the
+  runbook (aged-out checklist, per-step rollback, least-privilege IAM). Run from
+  `deploy/lifecycle/` with its own venv: `.venv/bin/python brief.py status`,
+  `.venv/bin/python -m pytest -q`.
 - `deploy/scheduled-task-audio.md`, `deploy/audio_email.py`, `deploy/iam-policy.json`,
   `deploy/audio-mail-integration.md`, `deploy/validation-handoff.md` — the **now-dead local Desktop
   path** (retired, not reactivated — agent-system-redesign epic; kept as historical reference only).
@@ -95,19 +102,24 @@ Each stack's own `README.md` is the detailed source of truth (resources, IAM, DN
 secret rotation). Summary:
 
 - **`ManagedAgentSandboxStack`** (`deploy/managed-agent/cdk/`) — microVM image/execution roles,
-  launcher Lambda + webhook API, idempotency DynamoDB table, Anthropic environment-key +
-  webhook-signing secrets.
+  launcher Lambda + webhook API (throttled, 5 rps / burst 10), idempotency DynamoDB table,
+  Anthropic environment-key + webhook-signing secrets. **Parameter `WebhookWafEnabled`**
+  (default `"true"`) conditions the WAF web ACL + its association (ADR-0019).
 - **`BriefSubscribersStack`** (`deploy/subscribers/`) — `brief-subscribers` DynamoDB table,
   subscribe/confirm/unsubscribe Lambdas, welcome-send Lambda, CloudFront site at
-  `briefing.mschweier.com`.
+  `briefing.mschweier.com`. **Parameter `SignupsPaused`** (default `"false"`) makes `/subscribe`
+  answer 503 while the brief hibernates (ADR-0019).
 - **`FeedbackStack`** (`deploy/feedback/`) — `brief-feedback` DynamoDB table, submit Lambda, the
   shared feedback-token signing secret, CloudFront site at `feedback.mschweier.com`.
 - **`BriefDeliveryStack`** (`deploy/delivery/`) — `brief-deliveries` DynamoDB table (delivery
   tracking + idempotency dedup, `expiresAt` TTL), the delivery-bearer + recent-briefs-read-token
   secrets, the single `brief-delivery-deliver` Lambda (derive HTML → Polly → SES → archive), HTTP API
   `POST /deliver` + `GET /deliver/{id}` + `GET /recent-briefs`. Its role holds the delivery grants
-  (Polly/S3/SES/DynamoDB-Query) that will move **off** `MicroVmExecutionRole` at the ADR-0015
-  cut-over. **Not yet on the production delivery path** — production still delivers in-VM.
+  (Polly/S3/SES/DynamoDB-Query) that moved **off** `MicroVmExecutionRole` at the ADR-0015
+  cut-over. **This IS the production delivery path** (since 2026-07-07): every weekday send goes
+  through `POST /deliver` and the content MicroVM holds zero AWS delivery IAM. *(This entry used to
+  say "not yet on the production delivery path — production still delivers in-VM"; that has been
+  wrong since the cut-over, corrected 2026-12-13.)*
 - IAM user `cowork-polly-tts` — the **original, now-fallback-only** least-priv user (Polly synth
   + S3 rw on one bucket + SES send from `aibriefing@mschweier.com` + a GSI-scoped DynamoDB Query)
   used by the local Desktop task. Policy: `deploy/iam-policy.json`.
@@ -119,9 +131,12 @@ secret rotation). Summary:
   by the next stack deployment. Brief emails carry an audio link instead of an MP3 attachment once
   the staged rollout (phases 2–5 per ADR-0017) completes.
 - SES domain identity `mschweier.com` (DKIM-verified); all mail sends from
-  `aibriefing@mschweier.com`. Owner still receives at `mail@mschweier.com`. **Still SES
-  sandbox** — production access is a tracked, not-yet-done follow-up (see
-  `deploy/subscribers/README.md`).
+  `aibriefing@mschweier.com`. Owner still receives at `mail@mschweier.com`. **SES production access
+  IS enabled** — verified 2026-12-13 (`aws sesv2 get-account`: `ProductionAccessEnabled: true`,
+  50,000 sends/day, 14/s, enforcement HEALTHY), so recipients no longer need individual
+  verification. *(This entry, `deploy/subscribers/README.md` and several older PRDs/ADRs said
+  "still SES sandbox"; that is out of date — the READMEs are corrected, the historical PRD/ADR
+  statements are left as the record of what was true then.)*
 
 ## How to validate / change
 
@@ -147,6 +162,11 @@ need to sanity-check them: `python3 -m py_compile deploy/audio_email.py` /
 - **Any `sources.md` edit is a production deployment change:** regenerate the source-URL block into
   the production `initial_prompt` and the carrier candidates' task prompts, then create a new
   scheduled deployment (ADR-0018; `deploy/managed-agent/README.md` step 3b).
+- **Never pass the hibernation parameters by hand** (`WebhookWafEnabled`, `SignupsPaused`) and never
+  use `cdk deploy --no-previous-parameters`: the CLI preserves an already-set parameter, which is
+  what stops an unrelated deploy from silently un-hibernating the pipeline (ADR-0019 D1).
+  `deploy/managed-agent/cdk/cdk.json` also commits `"deliveryDecoupled": true` — only an explicit
+  `-c deliveryDecoupled=false` (the documented ADR-0015 rollback) re-grants the microVM delivery IAM.
 
 ## Active planning docs (auto-imported)
 

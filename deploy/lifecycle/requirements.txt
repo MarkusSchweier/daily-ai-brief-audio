@@ -1,0 +1,9 @@
+# Runtime dependencies of deploy/lifecycle/brief.py.
+#
+# boto3 for the AWS side (CloudFormation, S3, WAFv2, Secrets Manager metadata, DynamoDB
+# counts, and the `lambda-microvms` service model used for image versions — check it is
+# available with `python3 -c "import boto3; boto3.client('lambda-microvms')"`).
+# httpx for the Anthropic Managed Agents API, matching deploy/candidates/ and the eval
+# harness.
+boto3>=1.43.41
+httpx>=0.28.1
