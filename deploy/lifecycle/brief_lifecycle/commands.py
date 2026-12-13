@@ -49,6 +49,7 @@ class LiveState:
     model: dict[str, Any] | None = None
     model_error: str | None = None
     archive_keys: list[str] | None = None
+    archive_total: int = 0
     archive_error: str | None = None
     extras: dict[str, Any] = field(default_factory=dict)
 
@@ -153,21 +154,40 @@ def gather(aws: AwsOps, platform: PlatformOps, *, deployment_id: str, with_model
                 live.model_error = f"{type(exc).__name__}: {exc}"
 
     try:
-        live.archive_keys = recent_archive_keys(aws)
+        live.archive_keys, live.archive_total = recent_archive_keys(aws)
     except Exception as exc:  # noqa: BLE001
         live.archive_error = f"{type(exc).__name__}: {exc}"
 
     return live
 
 
-def recent_archive_keys(aws: AwsOps, *, limit: int = 5) -> list[str]:
-    """The most recent archived editions under `briefs/` -- proof the archive survived
-    the suspension (FR-9 "archive reachable")."""
-    response = aws.client("s3").list_objects_v2(
-        Bucket=config.PIPELINE_BUCKET, Prefix="briefs/", Delimiter="/", MaxKeys=1000
-    )
-    prefixes = [item["Prefix"] for item in response.get("CommonPrefixes", [])]
-    return sorted(prefixes)[-limit:]
+def recent_archive_keys(aws: AwsOps, *, limit: int = 5) -> tuple[list[str], int]:
+    """The most recent archived editions under `briefs/`, and how many there are in total
+    -- proof the archive survived the suspension (FR-9 "archive reachable").
+
+    Paginated: one `briefs/<date>/` prefix per edition means the 1,000-key page is reached
+    after about four years of weekdays, and after a long suspension "how much archive is
+    left" is exactly the question being asked. Returns (the newest `limit` prefixes, the
+    total count)."""
+    s3 = aws.client("s3")
+    prefixes: list[str] = []
+    token: str | None = None
+    while True:
+        kwargs: dict[str, Any] = {
+            "Bucket": config.PIPELINE_BUCKET,
+            "Prefix": "briefs/",
+            "Delimiter": "/",
+            "MaxKeys": 1000,
+        }
+        if token:
+            kwargs["ContinuationToken"] = token
+        response = s3.list_objects_v2(**kwargs)
+        prefixes.extend(item["Prefix"] for item in response.get("CommonPrefixes", []))
+        token = response.get("NextContinuationToken") if response.get("IsTruncated") else None
+        if not token:
+            break
+    ordered = sorted(prefixes)
+    return ordered[-limit:], len(ordered)
 
 
 def sessions_in_flight(platform: PlatformOps, deployment_id: str, *, now: datetime | None = None) -> list[str]:
@@ -321,7 +341,10 @@ def status(plan: Plan, live: LiveState) -> None:
         plan.say(f"Archive:            could not be listed ({live.archive_error})")
     else:
         keys = live.archive_keys or []
-        plan.say(f"Archive:            {len(keys)} recent edition(s) listed, most recent {keys[-1] if keys else 'none'}")
+        plan.say(
+            f"Archive:            {live.archive_total} archived edition(s) under briefs/, "
+            f"most recent {keys[-1] if keys else 'none'}"
+        )
 
     plan.say(
         f"microVM image:      {config.MICROVM_IMAGE_NAME} — latest active "
@@ -591,7 +614,7 @@ def run_resume_checks(
     results.append(checks.secrets_readable(live.secrets))
     results += checks.deployment_ready(live.deployment, live.environment)
     results += checks.agent_and_model(live.agent, live.model, live.model_error)
-    results.append(checks.archive_reachable(live.archive_keys, live.archive_error))
+    results.append(checks.archive_reachable(live.archive_keys, live.archive_error, total=live.archive_total))
 
     proven_by_test_run = False
     if test_run:

@@ -12,10 +12,14 @@ import copy
 import json
 import sys
 from dataclasses import dataclass, field
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
 import pytest
+from botocore import xform_name
+from botocore.session import get_session
+from botocore.validate import ParamValidator
 
 LIFECYCLE_DIR = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(LIFECYCLE_DIR))
@@ -59,9 +63,52 @@ class MutatingCallInDryRunError(AssertionError):
     """A fake client was asked to mutate something while the plan was a dry run."""
 
 
+class FakeParameterValidationError(AssertionError):
+    """The fake was called with parameters the REAL boto3 client would reject.
+
+    Reviewer finding B1 was exactly this and the hand-written fakes could not see it: they
+    accepted any keyword argument. Every fake call now goes through botocore's own
+    `ParamValidator` against the real service model first -- no credentials, no network,
+    the same check the real client runs before signing."""
+
+
+@lru_cache(maxsize=None)
+def _service_model(service: str):
+    return get_session().get_service_model(service)
+
+
+@lru_cache(maxsize=None)
+def _operation_by_method(service: str) -> dict[str, str]:
+    """`{python_method_name: OperationName}` for a service, e.g.
+    `{"put_bucket_lifecycle_configuration": "PutBucketLifecycleConfiguration"}`."""
+    model = _service_model(service)
+    return {xform_name(name): name for name in model.operation_names}
+
+
+def validate_call(service: str, method: str, kwargs: dict) -> None:
+    """Raise if the real client would reject this call's parameters."""
+    operation_name = _operation_by_method(service).get(method)
+    if operation_name is None:
+        raise FakeParameterValidationError(
+            f"{service} has no operation named `{method}` — the real boto3 client would raise "
+            f"AttributeError. Known: {sorted(_operation_by_method(service))[:8]}…"
+        )
+    input_shape = _service_model(service).operation_model(operation_name).input_shape
+    if input_shape is None:
+        if kwargs:
+            raise FakeParameterValidationError(f"{service}.{method} takes no parameters, got {sorted(kwargs)}")
+        return
+    report = ParamValidator().validate(kwargs, input_shape)
+    if report.has_errors():
+        raise FakeParameterValidationError(
+            f"the real boto3 client would refuse {service}.{method}:\n{report.generate_report()}"
+        )
+
+
 @dataclass
 class FakeClient:
-    """Records every call; refuses mutating calls when `allow_mutations` is False."""
+    """Records every call; validates its parameters against the real service model; and
+    refuses mutating calls when `allow_mutations` is False."""
 
     service: str
     mutating_methods: tuple[str, ...]
@@ -69,12 +116,16 @@ class FakeClient:
     calls: list[tuple[str, dict]] = field(default_factory=list)
     allow_mutations: bool = True
     failures: dict[str, Exception] = field(default_factory=dict)
+    #: Service name for the model lookup, when it differs from `service` (it never does
+    #: today; kept explicit so a future fake cannot silently skip validation).
+    model_service: str | None = None
 
     def __getattr__(self, name: str):
         if name.startswith("_"):
             raise AttributeError(name)
 
         def _call(**kwargs):
+            validate_call(self.model_service or self.service, name, kwargs)
             if name in self.mutating_methods and not self.allow_mutations:
                 raise MutatingCallInDryRunError(f"{self.service}.{name} called with {kwargs!r}")
             self.calls.append((name, kwargs))
@@ -222,8 +273,18 @@ class FakeAwsWorld:
                 self.web_acl_present = value == "true"
         return {"StackId": stack_name}
 
-    def _put_lifecycle(self, *, Bucket, LifecycleConfiguration):  # noqa: N803 - boto3 casing
-        self.lifecycle = copy.deepcopy(LifecycleConfiguration)
+    def _put_lifecycle(self, *, Bucket, LifecycleConfiguration, **top_level):  # noqa: N803 - boto3 casing
+        """Model the REAL replace semantics: the stored document is whatever the request
+        carried -- `Rules` from `LifecycleConfiguration` plus the top-level parameters.
+        Anything the caller forgot to re-send is GONE, which is the data-loss mode
+        FR-5/AC-5 is about (and `TransitionDefaultMinimumObjectSize` is a top-level
+        parameter, not a member of `LifecycleConfiguration`: reviewer finding B1)."""
+        document: dict[str, Any] = {"Rules": copy.deepcopy(LifecycleConfiguration["Rules"])}
+        for key, value in top_level.items():
+            if key in ("ChecksumAlgorithm", "ExpectedBucketOwner"):
+                continue  # request-only parameters, never echoed by the GET
+            document[key] = value
+        self.lifecycle = document
         return {}
 
     def _delete_version(self, *, imageIdentifier, imageVersion):  # noqa: N803 - service casing

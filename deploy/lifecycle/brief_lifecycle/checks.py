@@ -223,10 +223,13 @@ def webhook_endpoint_state(
     )
 
 
-def archive_reachable(recent_brief_keys: list[str] | None, error: str | None = None) -> CheckResult:
+def archive_reachable(
+    recent_brief_keys: list[str] | None, error: str | None = None, *, total: int | None = None
+) -> CheckResult:
     if error is not None:
         return CheckResult("Brief archive", WARN, f"could not list s3://{config.PIPELINE_BUCKET}/briefs/ ({error})")
-    count = len(recent_brief_keys or [])
+    keys = recent_brief_keys or []
+    count = total if total is not None else len(keys)
     if count == 0:
         return CheckResult(
             "Brief archive",
@@ -234,7 +237,7 @@ def archive_reachable(recent_brief_keys: list[str] | None, error: str | None = N
             f"s3://{config.PIPELINE_BUCKET}/briefs/ is empty — the first resumed run will have no priors "
             "for its dedup check",
         )
-    return CheckResult("Brief archive", PASS, f"{count} archived edition(s) reachable, most recent {recent_brief_keys[-1]}")
+    return CheckResult("Brief archive", PASS, f"{count} archived edition(s) reachable, most recent {keys[-1]}")
 
 
 def no_session_in_flight(in_flight: list[str]) -> CheckResult:

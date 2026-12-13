@@ -76,18 +76,9 @@ class _ValidatingS3:
 # --- 1. the lifecycle PUT (BLOCKING) ------------------------------------------------
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "aws.set_briefs_expiry_status() passes the whole GET document as "
-        "LifecycleConfiguration, but TransitionDefaultMinimumObjectSize is a TOP-LEVEL "
-        "parameter of PutBucketLifecycleConfiguration, not a member of "
-        "LifecycleConfiguration (which accepts only Rules). The live bucket returns that "
-        "key, so `suspend --execute` raises ParamValidationError at step 5 -- after the "
-        "deployment and sign-ups are already paused -- and the briefs/ 90-day expiry stays "
-        "ENABLED. Re-running fails identically."
-    ),
-)
+# FIXED (B1): `TransitionDefaultMinimumObjectSize` is now sent as the top-level parameter
+# it is, and the round-trip fingerprint covers it. The fakes in conftest.py validate every
+# call against the real service model, so this class of defect cannot return silently.
 def test_the_briefs_expiry_flip_passes_botocores_own_parameter_validation():
     s3 = _ValidatingS3(LIVE_LIFECYCLE)
     plan = Plan(execute=True, out=io.StringIO())
@@ -102,10 +93,7 @@ def test_the_briefs_expiry_flip_passes_botocores_own_parameter_validation():
     assert s3.puts[0].get("TransitionDefaultMinimumObjectSize") == "all_storage_classes_128K"
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="same defect as above, exercised through the full `suspend --execute` path",
-)
+# FIXED (B1), exercised through the full `suspend --execute` path.
 def test_suspend_reaches_the_end_against_a_parameter_validating_s3_client(tmp_path):
     world = FakeAwsWorld()
     clients = dict(world.clients)

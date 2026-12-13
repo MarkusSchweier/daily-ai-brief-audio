@@ -34,9 +34,27 @@ INHERITED_CREDENTIAL_ENV_VARS = (
     "AWS_SESSION_TOKEN",
     "AWS_SECURITY_TOKEN",
     "AWS_SHARED_CREDENTIALS_FILE",
+    # Not credentials, but they redirect or re-trust the calls just as effectively: an
+    # inherited endpoint override would point this tool at a local mock (a "suspend" that
+    # silently changes nothing), and a config-file or CA-bundle override can repoint the
+    # profile or the TLS trust store. An operator tool that reports on production must not
+    # inherit any of them from whatever shell it happens to be launched in.
+    "AWS_ENDPOINT_URL",
+    "AWS_CA_BUNDLE",
+    "AWS_CONFIG_FILE",
 )
 
+#: Per-service endpoint overrides (`AWS_ENDPOINT_URL_S3`, `AWS_ENDPOINT_URL_LAMBDA`, ...).
+#: Matched by prefix, because the set depends on which services exist.
+INHERITED_ENV_VAR_PREFIXES = ("AWS_ENDPOINT_URL_",)
+
 _NO_UPDATES_MESSAGE = "No updates are to be performed"
+
+#: Keys that `GetBucketLifecycleConfiguration` returns at the top level alongside `Rules`
+#: and that `PutBucketLifecycleConfiguration` also takes at the TOP LEVEL -- i.e. NOT
+#: inside `LifecycleConfiguration`, whose only member is `Rules` (reviewer finding B1).
+#: Confirmed against botocore's own service model, not assumed.
+_PUT_LIFECYCLE_TOP_LEVEL_PASSTHROUGH = ("TransitionDefaultMinimumObjectSize",)
 
 
 class AccountMismatchError(RuntimeError):
@@ -56,10 +74,15 @@ def strip_inherited_aws_credentials(environ: dict[str, str] | None = None) -> li
     """Remove inherited static AWS credentials from the process environment.
 
     Returns the names actually removed, so the caller can say so out loud -- silently
-    changing which identity a deploy tool runs as is exactly the kind of surprise this
-    repo's `env -u ...` convention exists to prevent."""
+    changing which identity a deploy tool runs as, or which endpoint it talks to, is
+    exactly the kind of surprise this repo's `env -u ...` convention exists to prevent."""
     env = os.environ if environ is None else environ
-    removed = [name for name in INHERITED_CREDENTIAL_ENV_VARS if env.get(name)]
+    removed = sorted(
+        name
+        for name in env
+        if env.get(name)
+        and (name in INHERITED_CREDENTIAL_ENV_VARS or name.startswith(INHERITED_ENV_VAR_PREFIXES))
+    )
     for name in removed:
         env.pop(name, None)
     return removed
@@ -244,7 +267,18 @@ class AwsOps:
         """Set ONLY the `expire-briefs-90-days` rule's Status, preserving every other
         field of the document byte-for-byte -- including `expire-audio-7-days` and the
         top-level `TransitionDefaultMinimumObjectSize`, which the replace semantics would
-        otherwise silently reset (D4, FR-5, AC-5)."""
+        otherwise silently reset (D4, FR-5, AC-5).
+
+        **The request shape is not the response shape** (reviewer finding B1, confirmed
+        against the service model): `GetBucketLifecycleConfiguration` RETURNS `Rules` and
+        `TransitionDefaultMinimumObjectSize` side by side at the top level, but on
+        `PutBucketLifecycleConfiguration` the `LifecycleConfiguration` structure accepts
+        **only** `Rules`, and `TransitionDefaultMinimumObjectSize` is its own TOP-LEVEL
+        parameter. Passing the GET document straight through made botocore reject the call
+        client-side -- so against the real bucket `suspend` would have raised at this step,
+        after the deployment and sign-ups were already paused, leaving the archive
+        expiring. The tests now run every fake call through botocore's own
+        `ParamValidator`, so a shape error like this cannot pass again."""
         current = self.briefs_rule_status(document)
         if current is None:
             raise RuntimeError(
@@ -255,16 +289,34 @@ class AwsOps:
             self._plan.note(f"s3://{config.PIPELINE_BUCKET}: {config.BRIEFS_EXPIRY_RULE_ID} is already {status}")
             return False
 
-        new_document = {
-            key: ([{**rule, "Status": status} if rule.get("ID") == config.BRIEFS_EXPIRY_RULE_ID else dict(rule)
-                   for rule in value] if key == "Rules" else value)
+        new_rules = [
+            {**rule, "Status": status} if rule.get("ID") == config.BRIEFS_EXPIRY_RULE_ID else dict(rule)
+            for rule in document.get("Rules", [])
+        ]
+        # Everything the GET returned that is NOT part of LifecycleConfiguration, carried
+        # across as the top-level request parameter it actually is. Only the fields the Put
+        # operation accepts are forwarded; an unknown future response key is reported
+        # rather than silently dropped or blindly sent.
+        passthrough = {
+            key: value
             for key, value in document.items()
+            if key in _PUT_LIFECYCLE_TOP_LEVEL_PASSTHROUGH and value is not None
         }
+        unknown = sorted(set(document) - {"Rules"} - set(_PUT_LIFECYCLE_TOP_LEVEL_PASSTHROUGH))
+        if unknown:
+            raise RuntimeError(
+                f"the lifecycle configuration of {config.PIPELINE_BUCKET} carries field(s) {unknown} that this "
+                "tool does not know how to send back on PutBucketLifecycleConfiguration — refusing to rewrite "
+                "the document and silently drop them. Update brief_lifecycle/aws.py."
+            )
+        expected = {"Rules": new_rules, **passthrough}
 
         def _apply() -> None:
             s3 = self.client("s3")
             s3.put_bucket_lifecycle_configuration(
-                Bucket=config.PIPELINE_BUCKET, LifecycleConfiguration=new_document
+                Bucket=config.PIPELINE_BUCKET,
+                LifecycleConfiguration={"Rules": new_rules},
+                **passthrough,
             )
             # Re-read and diff, so the round-trip is proven rather than assumed (D4).
             written = self.lifecycle_configuration()
@@ -273,7 +325,7 @@ class AwsOps:
                     f"lifecycle round-trip failed: {config.BRIEFS_EXPIRY_RULE_ID} is "
                     f"{self.briefs_rule_status(written)!r} after writing {status!r}"
                 )
-            if self._rule_fingerprint(written) != self._rule_fingerprint(new_document):
+            if self._document_fingerprint(written) != self._document_fingerprint(expected):
                 raise RuntimeError(
                     "lifecycle round-trip changed more than the one rule's Status — compare "
                     f"the state record with `aws s3api get-bucket-lifecycle-configuration --bucket {config.PIPELINE_BUCKET}`"
@@ -281,26 +333,59 @@ class AwsOps:
 
         self._plan.act(
             f"s3://{config.PIPELINE_BUCKET}: set {config.BRIEFS_EXPIRY_RULE_ID} to {status} "
-            f"(put-bucket-lifecycle-configuration with {len(new_document.get('Rules', []))} rules, "
-            f"{config.AUDIO_EXPIRY_RULE_ID} and TransitionDefaultMinimumObjectSize preserved)",
+            f"(put-bucket-lifecycle-configuration with {len(new_rules)} rules, "
+            f"{config.AUDIO_EXPIRY_RULE_ID} unchanged"
+            + (
+                f", TransitionDefaultMinimumObjectSize={passthrough['TransitionDefaultMinimumObjectSize']!r} "
+                "re-sent as the top-level parameter"
+                if "TransitionDefaultMinimumObjectSize" in passthrough
+                else ""
+            )
+            + ")",
             _apply,
         )
         return True
 
     @staticmethod
-    def _rule_fingerprint(document: dict[str, Any]) -> list[tuple]:
-        return sorted(
+    def _document_fingerprint(document: dict[str, Any]) -> tuple:
+        """What must survive the round trip: every rule's identity/status/filter/expiry
+        AND the top-level fields (the whole point of B1 -- a dropped
+        `TransitionDefaultMinimumObjectSize` has to be caught by the diff, not just by
+        reading the PUT call)."""
+        rules = sorted(
             (rule.get("ID"), rule.get("Status"), str(rule.get("Filter")), str(rule.get("Expiration")))
             for rule in document.get("Rules", [])
         )
+        top_level = tuple(
+            (key, document.get(key)) for key in sorted(_PUT_LIFECYCLE_TOP_LEVEL_PASSTHROUGH) if key in document
+        )
+        return (tuple(rules), top_level)
 
     # -- WAF -----------------------------------------------------------------------
     def web_acl(self) -> dict[str, Any] | None:
-        response = self.client("wafv2").list_web_acls(Scope=config.WEB_ACL_SCOPE, Limit=100)
-        for acl in response.get("WebACLs", []):
-            if acl.get("Name") == config.WEB_ACL_NAME:
-                return acl
-        return None
+        """Find this project's web ACL, following `NextMarker` to the end.
+
+        WAFv2 returns a `NextMarker` even when a single page covered everything (the live
+        account returns `NextMarker: "daily-brief-agent-webhook-web-acl"` for one ACL), so
+        "absent" must mean "not on ANY page" -- otherwise a future account with more ACLs
+        could make `resume` report the WAF missing and refuse, or make `status` lie."""
+        wafv2 = self.client("wafv2")
+        marker: str | None = None
+        seen = 0
+        while True:
+            kwargs: dict[str, Any] = {"Scope": config.WEB_ACL_SCOPE, "Limit": 100}
+            if marker:
+                kwargs["NextMarker"] = marker
+            response = wafv2.list_web_acls(**kwargs)
+            page = response.get("WebACLs", [])
+            seen += len(page)
+            for acl in page:
+                if acl.get("Name") == config.WEB_ACL_NAME:
+                    return acl
+            marker = response.get("NextMarker")
+            # An empty page means the end even when a marker is echoed back.
+            if not marker or not page:
+                return None
 
     def web_acl_resources(self, web_acl_arn: str) -> list[str]:
         response = self.client("wafv2").list_resources_for_web_acl(
@@ -364,18 +449,35 @@ class AwsOps:
 
     # -- subscribers (COUNTS ONLY -- never an address) ------------------------------
     def subscriber_counts(self) -> dict[str, int]:
+        """Counts per status, paginated.
+
+        A `Select=COUNT` Query still stops at 1 MB of EXAMINED data and returns
+        `LastEvaluatedKey`, so a partial count is a real possibility as the table grows --
+        and an undercount here would be reported to the owner as fact. Four confirmed
+        subscribers will never paginate; the loop is there so the number stays true if
+        that ever changes."""
         client = self.client("dynamodb")
         counts: dict[str, int] = {}
         for status in config.SUBSCRIBER_STATUSES:
-            response = client.query(
-                TableName=config.SUBSCRIBERS_TABLE,
-                IndexName=config.SUBSCRIBERS_STATUS_INDEX,
-                KeyConditionExpression="#s = :v",
-                ExpressionAttributeNames={"#s": "status"},
-                ExpressionAttributeValues={":v": {"S": status}},
-                Select="COUNT",
-            )
-            counts[status] = int(response.get("Count", 0))
+            total = 0
+            start_key: dict[str, Any] | None = None
+            while True:
+                kwargs: dict[str, Any] = {
+                    "TableName": config.SUBSCRIBERS_TABLE,
+                    "IndexName": config.SUBSCRIBERS_STATUS_INDEX,
+                    "KeyConditionExpression": "#s = :v",
+                    "ExpressionAttributeNames": {"#s": "status"},
+                    "ExpressionAttributeValues": {":v": {"S": status}},
+                    "Select": "COUNT",
+                }
+                if start_key:
+                    kwargs["ExclusiveStartKey"] = start_key
+                response = client.query(**kwargs)
+                total += int(response.get("Count", 0))
+                start_key = response.get("LastEvaluatedKey")
+                if not start_key:
+                    break
+            counts[status] = total
         return counts
 
 

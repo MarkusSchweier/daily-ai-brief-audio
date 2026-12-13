@@ -100,13 +100,17 @@ def test_only_the_briefs_rule_status_changes(world, tmp_path):
     }
 
 
-def test_the_put_call_carries_the_whole_document(world, tmp_path):
+def test_the_put_call_carries_every_rule_and_the_top_level_field(world, tmp_path):
+    """Reviewer finding B1: `LifecycleConfiguration` takes ONLY `Rules`;
+    `TransitionDefaultMinimumObjectSize` is a top-level parameter of the Put operation.
+    Both have to be on the request, in the right place."""
     plan = Plan(execute=True)
     _run_suspend(plan, world, FakeHttpClient(), state_path=tmp_path / "s.json")
     (_, kwargs), = [call for call in world.s3.calls if call[0] == "put_bucket_lifecycle_configuration"]
-    document = kwargs["LifecycleConfiguration"]
-    assert "TransitionDefaultMinimumObjectSize" in document
-    assert {rule["ID"] for rule in document["Rules"]} == {
+
+    assert set(kwargs["LifecycleConfiguration"]) == {"Rules"}
+    assert kwargs["TransitionDefaultMinimumObjectSize"] == "all_storage_classes_128K"
+    assert {rule["ID"] for rule in kwargs["LifecycleConfiguration"]["Rules"]} == {
         config.AUDIO_EXPIRY_RULE_ID,
         config.BRIEFS_EXPIRY_RULE_ID,
     }
