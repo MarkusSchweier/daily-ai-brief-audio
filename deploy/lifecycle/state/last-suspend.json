@@ -1,0 +1,145 @@
+{
+  "schemaVersion": 1,
+  "capturedAt": "2026-12-13T10:11:58.411163Z",
+  "capturedBy": "deploy/lifecycle/brief.py suspend",
+  "note": "Pre-suspension state of the Daily AI Brief pipeline. `resume` compares against this. Contains ids, parameter values, the bucket lifecycle document and version numbers only \u2014 no secret values and no personal data.",
+  "aws": {
+    "account": "740353583786",
+    "region": "us-east-1",
+    "callerArn": "arn:aws:iam::740353583786:root"
+  },
+  "platform": {
+    "deploymentId": "depl_TEST",
+    "deploymentName": "daily-ai-brief-scheduled",
+    "status": "active",
+    "pausedReason": null,
+    "environmentId": "env_TEST",
+    "environmentType": "self_hosted",
+    "environmentState": "active",
+    "agentId": "agent_TEST",
+    "agentVersion": 4,
+    "agentModelId": "claude-haiku-5-5",
+    "schedule": {
+      "expression": "7 6 * * 1-5",
+      "timezone": "Europe/Berlin"
+    },
+    "upcomingRunsAt": [
+      "2026-12-14T05:07:00Z"
+    ],
+    "lastRunAt": "2026-12-11T05:12:25Z"
+  },
+  "stacks": {
+    "ManagedAgentSandboxStack": {
+      "status": "UPDATE_COMPLETE",
+      "parameters": {
+        "BootstrapVersion": "/cdk-bootstrap/hnb659fds/version",
+        "WebhookWafEnabled": "true"
+      }
+    },
+    "BriefSubscribersStack": {
+      "status": "UPDATE_COMPLETE",
+      "parameters": {
+        "BootstrapVersion": "/cdk-bootstrap/hnb659fds/version",
+        "SignupsPaused": "false"
+      }
+    }
+  },
+  "s3Lifecycle": {
+    "bucket": "cowork-polly-tts-740353583786",
+    "configuration": {
+      "TransitionDefaultMinimumObjectSize": "all_storage_classes_128K",
+      "Rules": [
+        {
+          "Expiration": {
+            "Days": 7
+          },
+          "ID": "expire-audio-7-days",
+          "Filter": {
+            "Prefix": "audio/"
+          },
+          "Status": "Enabled"
+        },
+        {
+          "Expiration": {
+            "Days": 90
+          },
+          "ID": "expire-briefs-90-days",
+          "Filter": {
+            "Prefix": "briefs/"
+          },
+          "Status": "Enabled"
+        }
+      ]
+    }
+  },
+  "waf": {
+    "name": "daily-brief-agent-webhook-web-acl",
+    "present": true,
+    "id": "abc",
+    "arn": "arn:aws:wafv2:us-east-1:740353583786:regional/webacl/daily-brief-agent-webhook-web-acl/abc",
+    "associatedResources": [
+      "arn:aws:apigateway:us-east-1::/restapis/bz4yv27wjf/stages/prod"
+    ]
+  },
+  "microvmImage": {
+    "name": "claude-daily-brief-worker",
+    "latestActiveImageVersion": "13.0",
+    "activeVersions": [
+      "1.0",
+      "2.0",
+      "3.0",
+      "4.0",
+      "5.0",
+      "6.0",
+      "7.0",
+      "8.0",
+      "9.0",
+      "10.0",
+      "11.0",
+      "12.0",
+      "13.0"
+    ]
+  },
+  "secrets": [
+    {
+      "name": "daily-brief-agent/anthropic-environment-key",
+      "exists": true,
+      "scheduledDeletionAt": null,
+      "lastChangedAt": null,
+      "rotationEnabled": false
+    },
+    {
+      "name": "daily-brief-agent/anthropic-webhook-signing-secret",
+      "exists": true,
+      "scheduledDeletionAt": null,
+      "lastChangedAt": null,
+      "rotationEnabled": false
+    },
+    {
+      "name": "daily-ai-brief/delivery-bearer-secret",
+      "exists": true,
+      "scheduledDeletionAt": null,
+      "lastChangedAt": null,
+      "rotationEnabled": false
+    },
+    {
+      "name": "daily-ai-brief/recent-briefs-read-bearer-secret",
+      "exists": true,
+      "scheduledDeletionAt": null,
+      "lastChangedAt": null,
+      "rotationEnabled": false
+    },
+    {
+      "name": "daily-ai-brief/feedback-token-signing-secret",
+      "exists": true,
+      "scheduledDeletionAt": null,
+      "lastChangedAt": null,
+      "rotationEnabled": false
+    }
+  ],
+  "subscriberCounts": {
+    "confirmed": 4,
+    "pending": 0,
+    "unsubscribed": 0
+  }
+}

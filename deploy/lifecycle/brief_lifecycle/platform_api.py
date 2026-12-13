@@ -45,6 +45,22 @@ FAILED_SESSION_STATUSES = ("failed", "error", "errored", "terminated")
 #: §9.5 follow-up 3).
 RETRYABLE_STATUS_CODES = (408, 429, 500, 502, 503, 504)
 
+#: Calls that must NEVER be retried automatically, because repeating them creates a
+#: second resource rather than re-asserting the same state: creating a deployment and
+#: starting a run. `/pause`, `/unpause` and `/archive` are idempotent and are retried.
+NON_IDEMPOTENT_ENDPOINTS = (
+    ("POST", "/v1/deployments"),  # exact path only -- the sub-resources below are different
+    ("POST", "/run"),  # suffix: /v1/deployments/{id}/run
+)
+
+#: Name prefix every temporary `--test-run` deployment gets, so a leftover from an
+#: interrupted run can be found and archived at the start of the next one.
+TEST_RUN_DEPLOYMENT_PREFIX = "lifecycle-resume-no-delivery-"
+
+
+def _is_non_idempotent(method: str, url: str) -> bool:
+    return method.upper() == "POST" and (url == "/v1/deployments" or url.endswith("/run"))
+
 
 def get_api_key() -> str:
     key = os.environ.get(API_KEY_ENV_VAR, "").strip()
@@ -117,7 +133,17 @@ class PlatformOps:
         """One HTTP call, retrying transient network errors and 5xx/429 responses.
 
         Deliberately does NOT retry 4xx other than 429: a 404 on a deployment id is a
-        real problem the operator must see, not something to paper over."""
+        real problem the operator must see, not something to paper over.
+
+        **Nor does it retry a non-idempotent POST** (reviewer finding): a connection reset
+        after `POST /v1/deployments` or `POST /run` has already reached the server leaves
+        the request done but unacknowledged, so a retry creates a SECOND temporary
+        deployment (leaked, unarchived, invisible to the caller) or starts a SECOND
+        session — two concurrent agent runs, billed and writing into the same workspace.
+        Those calls are listed in `NON_IDEMPOTENT_ENDPOINTS` and fail fast; `pause`,
+        `unpause` and `archive` are idempotent state assertions and stay retried."""
+        if _is_non_idempotent(method, url):
+            attempts = 1
         last_error: Exception | None = None
         for attempt in range(attempts):
             try:
@@ -245,6 +271,8 @@ class PlatformOps:
             )
             return None
 
+        self.archive_leftover_test_deployments()
+
         deployment_id = self._create_temporary_deployment(
             agent_id=agent_id,
             agent_version=agent_version,
@@ -279,6 +307,27 @@ class PlatformOps:
                     f"temporary deployment {deployment_id} "
                     + ("archived" if archived else "COULD NOT BE ARCHIVED — archive it by hand")
                 )
+
+    def archive_leftover_test_deployments(self) -> list[str]:
+        """Archive any temporary test deployment left behind by an earlier run.
+
+        The `finally` in `run_no_delivery_test` archives its own deployment, but a killed
+        process (Ctrl-C, a laptop that slept, the connection resets this repo has already
+        hit twice) leaves a live, `/run`-able deployment carrying the production prompt
+        behind. Found by name prefix, since that is the only handle we control. Returns
+        the ids archived."""
+        archived: list[str] = []
+        for deployment in self.live_deployments():
+            name = deployment.get("name") or ""
+            if not name.startswith(TEST_RUN_DEPLOYMENT_PREFIX) or deployment.get("archived_at"):
+                continue
+            identifier = deployment.get("id")
+            if not identifier:
+                continue
+            self._plan.note(f"archiving a leftover test deployment from an earlier run: {identifier} ({name})")
+            self._request("POST", f"/v1/deployments/{identifier}/archive")
+            archived.append(identifier)
+        return archived
 
     def _create_temporary_deployment(
         self,

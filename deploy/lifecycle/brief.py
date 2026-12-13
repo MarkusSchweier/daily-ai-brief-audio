@@ -32,6 +32,9 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+import httpx  # noqa: E402
+from botocore.exceptions import BotoCoreError, ClientError, ParamValidationError, WaiterError  # noqa: E402
+
 from brief_lifecycle import commands, config  # noqa: E402
 from brief_lifecycle.aws import (  # noqa: E402
     AccountMismatchError,
@@ -41,7 +44,24 @@ from brief_lifecycle.aws import (  # noqa: E402
     strip_inherited_aws_credentials,
 )
 from brief_lifecycle.plan import Plan  # noqa: E402
-from brief_lifecycle.platform_api import PlatformOps  # noqa: E402
+from brief_lifecycle.platform_api import PlatformOps, PromptSurgeryError  # noqa: E402
+from brief_lifecycle.state import StateRecordError  # noqa: E402
+
+#: Where to look when CloudFormation is the thing that failed.
+_STACK_EVENTS_HINT = (
+    "aws cloudformation describe-stack-events --region {region} --stack-name {stack} "
+    '--max-items 25 --query "StackEvents[].{{T:Timestamp,S:ResourceStatus,R:LogicalResourceId,Reason:ResourceStatusReason}}" '
+    "--output table"
+)
+
+
+def _stack_events_hint() -> str:
+    """Print the command for both stacks — whichever update failed, this is what shows
+    the actual CloudFormation reason, which the API error itself usually does not."""
+    return "\n".join(
+        "  " + _STACK_EVENTS_HINT.format(region=config.AWS_REGION, stack=stack)
+        for stack in (config.MANAGED_AGENT_STACK, config.SUBSCRIBERS_STACK)
+    )
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -170,6 +190,31 @@ def main(argv: list[str] | None = None) -> int:
     except commands.SuspendAborted as exc:
         print(f"\nSTOPPED: {exc}", file=sys.stderr)
         return 4
+    except (WaiterError, ClientError, ParamValidationError, BotoCoreError) as exc:
+        # An AWS call failed. The steps BEFORE it have happened; the steps after it have
+        # not. Re-running the same verb continues from here (every step inspects before
+        # acting), which is the property the operator needs to be told about.
+        print(f"\nSTOPPED: AWS call failed — {commands.describe_error(exc)}", file=sys.stderr)
+        print(f"Nothing after this step ran; re-run `{args.command}` when fixed.", file=sys.stderr)
+        print("\nWhat CloudFormation itself says, if a stack update was the failing step:", file=sys.stderr)
+        print(_stack_events_hint(), file=sys.stderr)
+        return 5
+    except (httpx.HTTPError, TimeoutError) as exc:
+        print(f"\nSTOPPED: Anthropic Platform call failed — {commands.describe_error(exc)}", file=sys.stderr)
+        print(f"Nothing after this step ran; re-run `{args.command}` when fixed.", file=sys.stderr)
+        return 6
+    except (StateRecordError, PromptSurgeryError) as exc:
+        # Both are refusals to proceed with something unsafe (a record that would carry
+        # personal data; a "no-delivery" prompt that could still deliver).
+        print(f"\nREFUSED: {exc}", file=sys.stderr)
+        print(f"Nothing after this step ran; re-run `{args.command}` when fixed.", file=sys.stderr)
+        return 7
+    except commands.PruneConfirmationError as exc:
+        print(f"\nREFUSED: {exc}", file=sys.stderr)
+        return 8
+    except ValueError as exc:
+        print(f"\nREFUSED: {exc}", file=sys.stderr)
+        return 8
 
 
 if __name__ == "__main__":

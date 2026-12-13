@@ -49,6 +49,14 @@ class StateRecord:
         return node
 
 
+def version_key(version: str) -> tuple[int, ...]:
+    """Compare dotted image versions component-by-component, not as floats.
+
+    "13.0" vs "9.0" is the case that matters today (a string compare calls 9.0 the newer
+    one and `float()` only works while there is exactly one dot)."""
+    return tuple(int(part) if part.isdigit() else 0 for part in str(version).split("."))
+
+
 def redact_identity(arn: str) -> str:
     """Drop the session-name part of a caller ARN if it looks like an address.
 
@@ -180,8 +188,19 @@ def compare(record: StateRecord, current: dict[str, Any]) -> list[str]:
 
     recorded_image = record.get("microvmImage", "latestActiveImageVersion")
     current_image = (current.get("microvmImage") or {}).get("latestActiveImageVersion")
-    if recorded_image and recorded_image != current_image:
-        differences.append(f"microVM image latest active version: recorded {recorded_image}, now {current_image}")
+    if recorded_image and current_image and version_key(recorded_image) != version_key(current_image):
+        direction = "NEWER" if version_key(current_image) > version_key(recorded_image) else "OLDER"
+        differences.append(
+            f"microVM image latest active version: recorded {recorded_image}, now {current_image} ({direction} — "
+            + (
+                "an image was rebuilt during the suspension; validate it with --test-run"
+                if direction == "NEWER"
+                else "the recorded version is GONE, e.g. pruned; resume depends on the latest active one"
+            )
+            + ")"
+        )
+    elif recorded_image and not current_image:
+        differences.append(f"microVM image latest active version: recorded {recorded_image}, now unknown")
 
     recorded_agent = record.get("platform", "agentVersion")
     current_agent = (current.get("platform") or {}).get("agentVersion")

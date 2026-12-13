@@ -13,12 +13,13 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any
 
-from botocore.exceptions import ClientError
+import httpx
+from botocore.exceptions import ClientError, WaiterError
 
 from . import checks, config, state
 from .aws import AwsOps, StackState
 from .plan import Plan
-from .platform_api import PlatformOps, build_no_delivery_prompt
+from .platform_api import TEST_RUN_DEPLOYMENT_PREFIX, PlatformOps, build_no_delivery_prompt
 
 #: How recent a session has to be for "is anything in flight?" to bother looking at its
 #: event stream. A production run takes ~6 minutes; two hours is a wide margin.
@@ -31,6 +32,13 @@ class SuspendAborted(RuntimeError):
 
 class ResumeRefused(RuntimeError):
     """A resume preflight check failed, so nothing was unpaused (AC-9)."""
+
+
+class PruneConfirmationError(RuntimeError):
+    """`prune-images --execute` without the typed confirmation phrase (AC-13).
+
+    Its own type, so the CLI can report it as a refusal with its own exit code instead of
+    lumping it in with unexpected runtime errors."""
 
 
 @dataclass
@@ -286,7 +294,9 @@ def _parameter_line(stack_name: str, parameter: str, value: str) -> str:
 def status(plan: Plan, live: LiveState) -> None:
     plan.say("DAILY AI BRIEF — LIFECYCLE STATUS")
     plan.say("=" * 72)
-    plan.say(f"Account {config.AWS_ACCOUNT_ID} ({config.AWS_REGION}), as {live.caller_arn}")
+    # Redacted the same way the committed record is: an SSO caller ARN ends in the
+    # operator's email, and `status` output gets pasted into notes and tickets.
+    plan.say(f"Account {config.AWS_ACCOUNT_ID} ({config.AWS_REGION}), as {state.redact_identity(live.caller_arn)}")
     plan.say("")
     plan.say(f"Overall:            {live.hibernation_summary()}")
 
@@ -333,10 +343,26 @@ def status(plan: Plan, live: LiveState) -> None:
         days = (rule.get("Expiration") or {}).get("Days", "?")
         marker = "  <- the archive" if rule.get("ID") == config.BRIEFS_EXPIRY_RULE_ID else ""
         plan.say(f"                    {rule.get('ID')}: {rule.get('Status')}, {prefix} expires after {days}d{marker}")
-    if live.briefs_rule_status == "Enabled":
-        plan.say("                    NOTE: the archive is expiring on schedule (normal while active)")
-    else:
+    if live.briefs_rule_status != "Enabled":
         plan.say("                    NOTE: archive expiry is OFF — nothing in briefs/ is being deleted")
+    elif live.deployment_paused:
+        # The combination that quietly destroys the archive: nothing is being produced,
+        # and the 90-day expiry keeps deleting what is there. After 90 days of this the
+        # archive is empty and `GET /recent-briefs` has no priors to serve.
+        plan.say(
+            "                    *** WARNING: the deployment is PAUSED while the briefs/ expiry is still "
+            "ENABLED —"
+        )
+        plan.say(
+            "                    nothing is being written and everything older than 90 days is still being "
+            "deleted."
+        )
+        plan.say(
+            "                    Run `brief.py suspend --execute` to stop the expiry (step 5), or re-enable "
+            "the schedule."
+        )
+    else:
+        plan.say("                    NOTE: the archive is expiring on schedule (normal while active)")
 
     if live.archive_error:
         plan.say(f"Archive:            could not be listed ({live.archive_error})")
@@ -772,7 +798,7 @@ def run_resume_checks(
             agent_version=(live.deployment.get("agent") or {}).get("version"),
             environment_id=live.deployment.get("environment_id", ""),
             task_prompt=build_no_delivery_prompt(config.production_initial_prompt()),
-            deployment_name=f"lifecycle-resume-no-delivery-{datetime.now(timezone.utc):%Y%m%d-%H%M%S}",
+            deployment_name=f"{TEST_RUN_DEPLOYMENT_PREFIX}{datetime.now(timezone.utc):%Y%m%d-%H%M%S}",
         )
         if result is not None:
             plan.say(
@@ -846,7 +872,7 @@ def prune_images(
     summary = aws.image_summary()
     latest = summary.get("latestActiveImageVersion")
     versions = [v for v in aws.image_versions() if v.get("status") == "ACTIVE"]
-    ordered = sorted(versions, key=lambda item: float(item.get("imageVersion", 0)), reverse=True)
+    ordered = sorted(versions, key=lambda item: state.version_key(item.get("imageVersion", "")), reverse=True)
 
     plan.say("PRUNE IMAGE VERSIONS — IRREVERSIBLE")
     plan.say("=" * 72)
@@ -881,7 +907,7 @@ def prune_images(
         return
 
     if plan.execute and confirmation != PRUNE_CONFIRMATION_PHRASE:
-        raise RuntimeError(
+        raise PruneConfirmationError(
             f"refusing to delete anything: pass --confirm {PRUNE_CONFIRMATION_PHRASE!r} in addition to "
             "--execute. This cannot be undone."
         )
@@ -893,6 +919,18 @@ def prune_images(
     plan.say(plan.summary())
 
 
-def describe_client_error(exc: ClientError) -> str:
-    error = exc.response.get("Error", {})
-    return f"{error.get('Code', 'ClientError')}: {error.get('Message', str(exc))}"
+def describe_error(exc: BaseException) -> str:
+    """A short, operator-readable one-liner for an AWS or HTTP failure.
+
+    Botocore's `str(ClientError)` is long and starts with the operation name; the bit that
+    matters is the code and the message, which is what a runbook reader needs in order to
+    decide whether to fix IAM, wait, or call it a day."""
+    if isinstance(exc, ClientError):
+        error = exc.response.get("Error", {})
+        operation = exc.operation_name or "an AWS call"
+        return f"{operation}: {error.get('Code', 'ClientError')}: {error.get('Message', str(exc))}"
+    if isinstance(exc, WaiterError):
+        return f"waiter {exc.name}: {exc.reason or exc}"
+    if isinstance(exc, httpx.HTTPStatusError) and exc.response is not None:
+        return f"{exc.request.method} {exc.request.url.path} -> HTTP {exc.response.status_code}"
+    return f"{type(exc).__name__}: {exc}"

@@ -25,6 +25,7 @@ from botocore.exceptions import ClientError
 
 from . import config
 from .plan import Plan
+from .state import version_key
 
 #: Static-credential environment variables a parent shell may have exported. They would
 #: silently override the profile, so they are removed before any client is built.
@@ -413,7 +414,9 @@ class AwsOps:
             if not token:
                 break
             kwargs["nextToken"] = token
-        return sorted(items, key=lambda item: float(item.get("imageVersion", 0)))
+        # Sorted numerically by component (see state.version_key): a string sort puts
+        # "9.0" after "13.0", and float() only survives while there is one dot.
+        return sorted(items, key=lambda item: version_key(item.get("imageVersion", "")))
 
     def delete_image_version(self, version: str) -> None:
         self._plan.act(
