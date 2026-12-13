@@ -319,3 +319,38 @@ happens.
   site that needs a test each.
 - **`status` reads from four places** — two stacks, S3, and the Platform — because hibernation state
   is genuinely distributed. It is the only command that should be run routinely while suspended.
+
+## Not done, on purpose (2026-12-13, after the review and security pass)
+
+Four things were raised, considered and deliberately left out of this change. None of them blocks
+suspending or resuming; each is recorded here so the next reader does not have to rediscover the
+reasoning.
+
+1. **Caching the webhook signing secret in the launcher.** The launcher reads
+   `daily-brief-agent/anthropic-webhook-signing-secret` from Secrets Manager on every invocation.
+   Caching it in module scope would cut a GetSecretValue per webhook and shave cold-start latency.
+   Rejected **for now**: it changes the code of the one Lambda that authenticates the webhook,
+   immediately before freezing the pipeline for an open-ended period, and that code's current
+   behaviour is proven by 45+ production sends. The saving is a fraction of a cent and milliseconds
+   on one request per weekday. If it is ever done, it belongs in a normal change with a real webhook
+   delivery behind it, not in a hibernation PR.
+2. **Log retention on the implicit Lambda log groups.** The six pipeline functions' log groups were
+   created implicitly by Lambda and retain **forever**; only the webhook API's access-log group has
+   an explicit one-month retention. Setting retention on implicit groups from CDK means either a
+   `logRetention` custom resource (a second Lambda plus its IAM) or importing each group — and a
+   suspended pipeline writes no logs, so the cost does not grow while hibernating. Rejected as
+   out of scope and not cost-relevant here; worth doing in a maintenance pass, with the custom
+   resource's own IAM reviewed.
+3. **A cost alert (AWS Budgets / a CloudWatch billing alarm).** Would catch "the bill did not fall
+   after suspending" or "something started costing money while idle" without the owner watching
+   Cost Explorer. Rejected as an **owner decision, created outside this PR**: it is a new always-on
+   resource with its own notification target (an SNS topic and a confirmed email subscription),
+   which is a choice about monitoring, not a part of hibernation. The PRD's AC-14 already says to
+   verify the first suspended month's bill by hand.
+4. **Minimising the data of the three `unsubscribed` rows.** Those rows keep `email`, `firstName`,
+   `lastName`, `sourceIp` and `createdAt` for people who have asked to stop receiving the brief;
+   only the status changed. Keeping them is what makes unsubscribe idempotent and stops a
+   re-subscribe from being silently dropped. Reducing them to a hash, or deleting them outright
+   after a retention period, is a **privacy/product decision for the owner** — and not one to make
+   inside a change whose whole premise is "delete nothing". Flagged here so it is not forgotten:
+   it is the only personal data in the system that serves no active purpose.
