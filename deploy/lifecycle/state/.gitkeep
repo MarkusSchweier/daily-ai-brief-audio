@@ -1,0 +1,4 @@
+`suspend --execute` writes last-suspend.json here, and that file IS committed on purpose
+(PRD suspend-resume.md FR-7): resume restores from a record, not from memory. It holds
+ids, parameter values, the bucket's prior lifecycle document and version numbers only —
+no secret values and no personal data (brief_lifecycle/state.py refuses to write either).
