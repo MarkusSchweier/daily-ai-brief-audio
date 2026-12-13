@@ -147,6 +147,14 @@ class BriefSubscribersStack(Stack):
                 point_in_time_recovery_enabled=True
             ),
             removal_policy=RemovalPolicy.RETAIN,
+            # RETAIN already stops CloudFormation from deleting the table with the stack;
+            # deletion protection also stops a direct `aws dynamodb delete-table` or a
+            # console click (ADR-0019: this data has to survive an open-ended hibernation,
+            # and the subscriber rows are the one thing here that cannot be regenerated).
+            # Set on the EXISTING table in place — DeletionProtectionEnabled is an
+            # updatable property, so this is not a replacement (confirm on `cdk diff`:
+            # the table must show as [~] with only that property added).
+            deletion_protection=True,
         )
         table.add_global_secondary_index(
             index_name="status-index",

@@ -10,6 +10,8 @@ Run from `deploy/managed-agent/cdk/` with its own venv (`.venv/bin/python -m pyt
 
 from __future__ import annotations
 
+import pytest
+
 from managed_agent.stack import (
     WEBHOOK_STAGE_THROTTLE_BURST_LIMIT,
     WEBHOOK_STAGE_THROTTLE_RATE_LIMIT,
@@ -126,11 +128,26 @@ def test_throttle_is_independent_of_the_waf_parameter():
 def test_context_flag_reads_cli_strings_the_way_an_operator_means_them():
     assert _context_flag("false") is False
     assert _context_flag("FALSE") is False
-    assert _context_flag("0") is False
-    assert _context_flag("no") is False
-    assert _context_flag("off") is False
-    assert _context_flag("") is False
-    assert _context_flag(None) is False
+    assert _context_flag("True") is True
     assert _context_flag("true") is True
     assert _context_flag(True) is True
     assert _context_flag(False) is False
+    # Unset context (the flag absent entirely) is OFF, not an error.
+    assert _context_flag(None) is False
+
+
+@pytest.mark.parametrize("value", ["", "   ", "0", "1", "yes", "no", "off", "on", "flase", "True!", 1, 0, [], {}])
+def test_context_flag_refuses_anything_that_is_not_true_or_false(value):
+    """Reviewer finding: this flag decides whether the production microVM role carries AWS
+    delivery IAM, so a typo must stop the synth rather than be guessed at in either
+    direction."""
+    with pytest.raises(ValueError, match="is not a boolean"):
+        _context_flag(value, name="deliveryDecoupled")
+
+
+def test_the_refusal_names_the_flag_and_the_accepted_values():
+    with pytest.raises(ValueError) as excinfo:
+        _context_flag("flase", name="deliveryDecoupled")
+    message = str(excinfo.value)
+    assert "deliveryDecoupled='flase'" in message
+    assert "`true` or `false`" in message

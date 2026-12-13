@@ -74,9 +74,19 @@ botocore==1.43.41
 aws-lambda-powertools==3.31.0
 
 # --- Transitive closure (do not edit by hand; re-derive from the deployed zip) -------
+#
+# THREE DELIBERATE BUMPS above the versions found in the deployed zip (2026-12-13, on the
+# security review of this branch): certifi 2026.6.17 -> 2026.10.18, anyio 4.14.1 -> 4.14.2
+# and urllib3 2.7.0 -> 2.8.0, all for published advisories. Verified before committing:
+# the three releases exist on PyPI, and `pip install --dry-run` with this branch's exact
+# platform lock (manylinux2014_aarch64 / cp313 / --only-binary=:all:) resolves all 24
+# packages to exactly these versions with no other change and no extra transitive. The
+# first deploy after this therefore DOES update the launcher's code asset -- that is the
+# point. Re-derive the rest of this list from the deployed artifact, never from `pip
+# freeze` on a dev machine.
 annotated-types==0.7.0
-anyio==4.14.1
-certifi==2026.6.17
+anyio==4.14.2
+certifi==2026.10.18
 distro==1.9.0
 docstring-parser==0.18.0
 h11==0.16.0
@@ -93,4 +103,4 @@ six==1.17.0
 sniffio==1.3.1
 typing-extensions==4.16.0
 typing-inspection==0.4.2
-urllib3==2.7.0
+urllib3==2.8.0

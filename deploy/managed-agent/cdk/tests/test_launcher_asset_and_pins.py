@@ -27,15 +27,18 @@ _PIN_RE = re.compile(r"^(?P<name>[A-Za-z0-9._-]+)==(?P<version>[A-Za-z0-9._+!-]+
 _DIRECT = {"anthropic", "standardwebhooks", "boto3", "botocore", "aws-lambda-powertools"}
 
 # The closure read from the DEPLOYED `daily-brief-agent-launcher` zip's `*.dist-info`
-# directories on 2026-12-13 (24 distributions). Normalized to PEP-503 names.
-_DEPLOYED_CLOSURE = {
+# directories on 2026-12-13 (24 distributions), PLUS the three deliberate security bumps
+# made on the security review of this branch (certifi, anyio, urllib3 -- see
+# requirements.txt's header). Normalized to PEP-503 names.
+_SECURITY_BUMPS = {"certifi": "2026.10.18", "anyio": "4.14.2", "urllib3": "2.8.0"}
+_EXPECTED_CLOSURE = {
     "annotated-types": "0.7.0",
     "anthropic": "0.116.0",
-    "anyio": "4.14.1",
+    "anyio": "4.14.2",
     "aws-lambda-powertools": "3.31.0",
     "boto3": "1.43.41",
     "botocore": "1.43.41",
-    "certifi": "2026.6.17",
+    "certifi": "2026.10.18",
     "distro": "1.9.0",
     "docstring-parser": "0.18.0",
     "h11": "0.16.0",
@@ -53,7 +56,7 @@ _DEPLOYED_CLOSURE = {
     "standardwebhooks": "1.0.1",
     "typing-extensions": "4.16.0",
     "typing-inspection": "0.4.2",
-    "urllib3": "2.7.0",
+    "urllib3": "2.8.0",
 }
 
 
@@ -81,8 +84,25 @@ def test_every_requirement_is_an_exact_pin():
         assert _PIN_RE.match(line), f"requirement is not pinned: {line!r}"
 
 
-def test_pins_match_the_deployed_closure_exactly():
-    assert _pins() == _DEPLOYED_CLOSURE
+def test_pins_match_the_expected_closure_exactly():
+    """The deployed closure with the three security bumps applied, and nothing else: a
+    fourth version drifting in means someone ran `pip freeze` instead of re-deriving."""
+    assert _pins() == _EXPECTED_CLOSURE
+
+
+def test_the_security_bumps_are_present_and_are_the_only_deviation():
+    pins = _pins()
+    for name, version in _SECURITY_BUMPS.items():
+        assert pins[name] == version, name
+    # Everything else still matches what the live Lambda was running on 2026-12-13.
+    deployed_before_the_bumps = {
+        **_EXPECTED_CLOSURE,
+        "certifi": "2026.6.17",
+        "anyio": "4.14.1",
+        "urllib3": "2.7.0",
+    }
+    differing = {k for k in pins if pins[k] != deployed_before_the_bumps[k]}
+    assert differing == set(_SECURITY_BUMPS)
 
 
 def test_the_direct_dependencies_are_all_present():

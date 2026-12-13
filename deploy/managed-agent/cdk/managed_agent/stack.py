@@ -254,21 +254,38 @@ WEBHOOK_STAGE_THROTTLE_RATE_LIMIT = 5
 WEBHOOK_STAGE_THROTTLE_BURST_LIMIT = 10
 
 
-def _context_flag(raw: object) -> bool:
-    """Interpret a CDK context value as a boolean flag.
+def _context_flag(raw: object, *, name: str = "flag") -> bool:
+    """Interpret a CDK context value as a boolean flag — strictly.
 
     Context reaches this stack two ways and they do NOT agree on types: `cdk.json`'s
     `"deliveryDecoupled": true` arrives as a real Python `bool`, while
     `-c deliveryDecoupled=false` on the CLI arrives as the STRING `"false"` -- and
     `bool("false")` is `True`. A bare `bool(...)` therefore reads an explicit
     command-line `=false` as ON, which for the `deliveryDecoupled` flag means "silently
-    ignore the operator's request to restore the delivery grants" (ADR-0019 D7). So the
-    usual string spellings of false are honored explicitly, and anything else falls
-    back to Python truthiness.
-    """
+    ignore the operator's request to restore the delivery grants" (ADR-0019 D7).
+
+    ONLY `true`/`false` (as a bool, or as a string in any case) are accepted. A typo
+    (`-c deliveryDecoupled=flase`, `=yes`, `=1`, or an empty `-c deliveryDecoupled=`)
+    raises at synth time rather than being guessed at: this flag decides whether the
+    production microVM role carries AWS delivery IAM, and the two wrong guesses are
+    "silently keep the grants" and "silently strip the grants mid-rollback". Reviewer
+    finding; the earlier version accepted `yes`/`0`/`off`/`""` and fell back to Python
+    truthiness for everything else."""
+    if isinstance(raw, bool):
+        return raw
+    if raw is None:
+        return False
     if isinstance(raw, str):
-        return raw.strip().lower() not in ("", "false", "0", "no", "off")
-    return bool(raw)
+        normalized = raw.strip().lower()
+        if normalized == "true":
+            return True
+        if normalized == "false":
+            return False
+    raise ValueError(
+        f"context value {name}={raw!r} is not a boolean: pass exactly `true` or `false` "
+        f"(e.g. `-c {name}=false`). Refusing to guess, because this flag controls whether "
+        "MicroVmExecutionRole carries AWS delivery permissions (ADR-0015 FR-1 / ADR-0019 D7)."
+    )
 
 # AWS-managed network connector ARN templates (confirmed against the reference
 # implementation's shared/constants.py — these are fixed AWS-owned ARNs per region,
@@ -565,7 +582,7 @@ class ManagedAgentSandboxStack(Stack):
         # IAM. Restoring the old grants (the documented ADR-0015 rollback) is an explicit
         # `-c deliveryDecoupled=false` -- which arrives as the string "false", hence
         # `_context_flag()` rather than `bool()` (see that helper's docstring).
-        if not _context_flag(self.node.try_get_context("deliveryDecoupled")):
+        if not _context_flag(self.node.try_get_context("deliveryDecoupled"), name="deliveryDecoupled"):
             # Sid "PollySynthesis" (Resource "*" — Polly synthesis tasks have no
             # resource-level ARN to scope to; identical to the live cowork-polly-tts policy).
             role.add_to_policy(

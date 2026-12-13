@@ -74,3 +74,26 @@ def test_no_resource_is_conditioned_on_the_pause():
     template = _template().to_json()
     assert "Conditions" not in template or not template["Conditions"]
     assert all("Condition" not in resource for resource in template["Resources"].values())
+
+
+# --- data durability (ADR-0019; reviewer item) ---------------------------------
+
+
+def test_the_subscriber_table_has_deletion_protection_and_retain():
+    """The subscriber rows are the only thing in this stack that cannot be regenerated,
+    and they have to survive an open-ended hibernation. RETAIN covers CloudFormation;
+    deletion protection also covers a direct `delete-table` or a console click."""
+    table_resources = _template().find_resources("AWS::DynamoDB::Table")
+    assert len(table_resources) == 1
+    (table,) = table_resources.values()
+    assert table["Properties"]["DeletionProtectionEnabled"] is True
+    assert table["DeletionPolicy"] == "Retain"
+    assert table["UpdateReplacePolicy"] == "Retain"
+
+
+def test_enabling_deletion_protection_does_not_rename_or_replace_the_table():
+    """A replacement would create a NEW empty table and orphan the real one. The table
+    name is explicit and the key schema is unchanged, so CloudFormation updates in place."""
+    (table,) = _template().find_resources("AWS::DynamoDB::Table").values()
+    assert table["Properties"]["TableName"] == "brief-subscribers"
+    assert table["Properties"]["KeySchema"] == [{"AttributeName": "email", "KeyType": "HASH"}]
