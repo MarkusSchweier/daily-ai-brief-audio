@@ -386,6 +386,70 @@ def status(plan: Plan, live: LiveState) -> None:
             plan.say("It matches the current state in every compared field.")
 
 
+# --- the deployment identity (H1) --------------------------------------------------
+
+
+def verify_live_deployment_identity(
+    plan: Plan, platform: PlatformOps, live: LiveState, *, deployment_id: str
+) -> None:
+    """Prove that `_live_deployment_id` really is the production schedule (H1).
+
+    The whole tool acts on one id read from `deployment.json`. If that id is stale — a
+    cut-over that forgot to update the file, an archived predecessor — then `suspend`
+    would pause something harmless, report success, and the real schedule would fire the
+    next weekday into a pipeline whose WAF had just been removed and whose sign-ups were
+    paused. So: the id must name a deployment that is active, not archived, carries a
+    cron schedule, and is the ONLY live deployment with upcoming runs.
+
+    `GET /v1/deployments` lists only live (non-archived) deployments — verified against
+    the live API, which returns exactly one.
+    """
+    plan.step("Preflight: the deployment id really is the production schedule")
+    deployment = live.deployment
+    schedule = deployment.get("schedule") or {}
+    upcoming = list(schedule.get("upcoming_runs_at") or [])
+
+    if deployment.get("archived_at"):
+        raise SuspendAborted(
+            f"deployment {deployment_id} (from deployment.json's `_live_deployment_id`) was archived at "
+            f"{deployment['archived_at']} — it is not the live schedule. Update `_live_deployment_id` to the "
+            "current scheduled deployment and re-run."
+        )
+    if not schedule or schedule.get("type") not in (None, "cron") or not schedule.get("expression"):
+        raise SuspendAborted(
+            f"deployment {deployment_id} (from deployment.json's `_live_deployment_id`) has no cron schedule "
+            f"({schedule or 'none'}) — it is not the production schedule. Update `_live_deployment_id`."
+        )
+
+    others = [
+        other
+        for other in platform.live_deployments()
+        if other.get("id") != deployment_id
+        and not other.get("archived_at")
+        and ((other.get("schedule") or {}).get("upcoming_runs_at") or [])
+    ]
+    if others:
+        names = ", ".join(f"{o.get('id')} ({o.get('name')})" for o in others)
+        raise SuspendAborted(
+            f"another scheduled deployment with upcoming runs exists besides {deployment_id}: {names}. "
+            "Suspending would leave it firing. Archive it, or point deployment.json's `_live_deployment_id` "
+            "at the right one, and re-run."
+        )
+
+    already_paused = (deployment.get("status") or "").lower() == "paused"
+    if not upcoming and not already_paused:
+        raise SuspendAborted(
+            f"deployment {deployment_id} is {deployment.get('status')!r} but reports no upcoming runs — "
+            "it is not firing, so `_live_deployment_id` may be stale. Verify it before suspending."
+        )
+    plan.note(
+        f"{deployment_id} is the only live deployment with upcoming runs "
+        f"(status {deployment.get('status')}, schedule {schedule.get('expression')} {schedule.get('timezone')}"
+        + (f", next {upcoming[0]}" if upcoming else ", already paused")
+        + ")"
+    )
+
+
 # --- suspend ---------------------------------------------------------------------
 
 
@@ -424,8 +488,23 @@ def suspend(
         )
     plan.note(f"the `{config.BRIEFS_EXPIRY_RULE_ID}` rule is present and can be disabled in place")
 
+    verify_live_deployment_identity(plan, platform, live, deployment_id=deployment_id)
+
     plan.step("1. Record the pre-suspension state (so resume restores from a record)")
-    if plan.execute:
+    existing = state.read_record(state_path)
+    currently_active = live.hibernation_summary() == "ACTIVE"
+    if existing is not None and not currently_active:
+        # B2: a second `suspend --execute` is the DOCUMENTED way to finish a half-finished
+        # suspend. Rewriting the record then would replace the pre-suspension values with
+        # already-suspended ones -- destroying the prior lifecycle document, the prior
+        # parameter values and the prior WAF state that FR-7 exists to preserve, i.e. the
+        # only copy of what `resume` has to restore.
+        plan.note(
+            f"keeping the existing record from {existing.captured_at} — the system is "
+            f"{live.hibernation_summary()}, so overwriting it now would replace the pre-suspension state "
+            "with already-suspended values"
+        )
+    elif plan.execute:
         record = state.build_record(
             caller_arn=live.caller_arn,
             deployment=live.deployment,
@@ -443,13 +522,32 @@ def suspend(
         written = state.write_record(record, state_path)
         plan.note(f"wrote {written}")
     else:
-        plan.note(f"WOULD write {state_path or config.STATE_FILE} (ids, parameters, lifecycle document, versions)")
+        target = state_path or config.STATE_FILE
+        plan.note(
+            f"WOULD write {target} (ids, parameters, lifecycle document, versions)"
+            if existing is None
+            else f"WOULD overwrite {target} (the system is ACTIVE, so the record is re-taken)"
+        )
 
     plan.step("2. Pause the scheduled deployment (Platform)")
     if live.deployment_paused:
         plan.note(f"deployment {deployment_id} is already paused — nothing to do")
     else:
         platform.pause(deployment_id)
+        if plan.execute:
+            # H1: prove the pause took, rather than trusting a 200. A schedule that is
+            # still live is the one failure mode that makes everything after this step
+            # dangerous (protection comes off while a run can still fire).
+            after = platform.deployment(deployment_id)
+            upcoming = list((after.get("schedule") or {}).get("upcoming_runs_at") or [])
+            if (after.get("status") or "").lower() != "paused" or upcoming:
+                raise SuspendAborted(
+                    f"deployment {deployment_id} still reports status "
+                    f"{after.get('status')!r} with {len(upcoming)} upcoming run(s) after the pause call "
+                    f"{('(next ' + upcoming[0] + ')') if upcoming else ''} — refusing to remove any "
+                    "protection while a scheduled run can still fire. Check the Console and re-run."
+                )
+            plan.note(f"confirmed paused, no upcoming runs (paused_reason {after.get('paused_reason')})")
 
     plan.step("3. Confirm no session is in flight")
     if plan.execute:

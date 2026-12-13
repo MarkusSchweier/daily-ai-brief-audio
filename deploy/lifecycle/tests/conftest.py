@@ -364,6 +364,10 @@ class FakeHttpClient:
         self.calls: list[tuple[str, str]] = []
         self.routes = routes or {}
         self.created_deployments: list[dict] = []
+        #: What `GET /v1/deployments` returns; defaults to just the production one.
+        self.live_deployments: list[dict] = []
+        #: Set False to model "the API accepted the pause but the schedule stayed live".
+        self.pause_actually_works = True
         self.session_events: list[dict] = []
         self.session_status_sequence: list[str] = ["idle"]
         self.fail_on: dict[str, Exception] = {}
@@ -379,6 +383,8 @@ class FakeHttpClient:
 
         if method == "GET" and url == f"/v1/deployments/{DEPLOYMENT_ID}":
             return FakeResponse(_deployment(self.paused))
+        if method == "GET" and url == "/v1/deployments":
+            return FakeResponse({"data": self.live_deployments or [_deployment(self.paused)]})
         if method == "GET" and url.startswith("/v1/agents/"):
             return FakeResponse({"id": AGENT_ID, "version": 4, "archived_at": None, "model": {"id": "claude-haiku-5-5"}})
         if method == "GET" and url.startswith("/v1/environments/"):
@@ -401,6 +407,16 @@ class FakeHttpClient:
             return FakeResponse({"id": "depl_TEMP"})
         if method == "POST" and url.endswith("/run"):
             return FakeResponse({"session_id": "sesn_TEST"})
+        if method == "POST" and url == f"/v1/deployments/{DEPLOYMENT_ID}/pause":
+            # Model the effect, so the post-pause verification (H1) is exercised rather
+            # than mocked away: a paused deployment reports `paused` with no upcoming run.
+            if not self.pause_actually_works:
+                return FakeResponse({})
+            self.paused = True
+            return FakeResponse(_deployment(True))
+        if method == "POST" and url == f"/v1/deployments/{DEPLOYMENT_ID}/unpause":
+            self.paused = False
+            return FakeResponse(_deployment(False))
         if method == "POST":
             return FakeResponse({})
         raise AssertionError(f"unexpected request {key}")

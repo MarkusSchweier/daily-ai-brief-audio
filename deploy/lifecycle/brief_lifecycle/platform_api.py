@@ -139,6 +139,22 @@ class PlatformOps:
     def deployment(self, deployment_id: str) -> dict[str, Any]:
         return self._get(f"/v1/deployments/{deployment_id}")
 
+    def live_deployments(self) -> list[dict[str, Any]]:
+        """`GET /v1/deployments` — every non-archived deployment.
+
+        Verified live 2026-12-13: the response is `{"data": [...]}` with no pagination
+        fields and contains only live deployments (one, the production schedule). The
+        `next_page` handling below is defensive, for the day that changes."""
+        deployments: list[dict[str, Any]] = []
+        page: str | None = None
+        while True:
+            params: dict[str, Any] = {"limit": 100, **({"page": page} if page else {})}
+            body = self._get("/v1/deployments", params=params)
+            deployments.extend(body.get("data", []))
+            page = body.get("next_page")
+            if not page:
+                return deployments
+
     def agent(self, agent_id: str) -> dict[str, Any]:
         return self._get(f"/v1/agents/{agent_id}")
 

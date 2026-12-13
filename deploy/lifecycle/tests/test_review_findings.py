@@ -111,16 +111,8 @@ def test_suspend_reaches_the_end_against_a_parameter_validating_s3_client(tmp_pa
 # --- 2. the state record must not be overwritten by a re-run ------------------------
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "commands.suspend() writes the record unconditionally, so a second "
-        "`suspend --execute` (the documented way to finish a half-finished suspend) "
-        "replaces the pre-suspension record with already-suspended values -- losing the "
-        "prior lifecycle document, the prior parameter values and the prior WAF state "
-        "that FR-7 exists to keep."
-    ),
-)
+# FIXED (B2): the record is written only when the system is ACTIVE or no record exists;
+# otherwise the existing one is kept and `suspend` says so.
 def test_a_second_suspend_does_not_overwrite_the_pre_suspension_record(tmp_path):
     path = tmp_path / "last-suspend.json"
 
