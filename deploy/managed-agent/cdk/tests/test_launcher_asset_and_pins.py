@@ -103,6 +103,18 @@ def test_asset_excludes_cover_every_dev_artifact_found_in_the_live_zip():
     assert {"tests", "requirements-dev.txt", ".coverage", "__pycache__"} <= set(LAUNCHER_ASSET_EXCLUDES)
 
 
+def test_a_local_virtualenv_cannot_change_the_asset():
+    """The README's own instructions create `microvm/launcher/.venv` to run the launcher's
+    unit tests — INSIDE the asset directory. Before this exclusion, doing so changed the
+    asset hash (a real, observed `cdk diff` difference on 2026-12-13): a ~40 MB
+    virtualenv was being copied into the deployment package."""
+    assert {".venv", "venv"} <= set(LAUNCHER_ASSET_EXCLUDES)
+    ignore = shutil.ignore_patterns(*LAUNCHER_ASSET_EXCLUDES)
+    ignored = ignore(str(LAUNCHER_DIR), [".venv", "venv", ".DS_Store", "launcher.py"])
+    assert {".venv", "venv", ".DS_Store"} <= set(ignored)
+    assert "launcher.py" not in ignored
+
+
 def test_the_copy_filter_drops_dev_artifacts_and_keeps_the_handler():
     """Exercises the real `shutil.ignore_patterns(*LAUNCHER_ASSET_EXCLUDES)` against the
     real launcher directory listing — the exact filter `_LocalPipBundling.try_bundle()`

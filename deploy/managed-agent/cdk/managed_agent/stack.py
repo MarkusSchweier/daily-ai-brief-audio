@@ -59,12 +59,21 @@ LAUNCHER_DIR = Path(__file__).resolve().parent.parent.parent / "microvm" / "laun
 # so they make the asset hash depend on whether someone ran the test suite before
 # synthesizing (ADR-0019 D7 #2's "a redeploy must not change code nobody changed").
 # `requirements.txt` is excluded too: pip has already consumed it by this point.
+#
+# `.venv` is in the list for a reason that bit during this very change: the README tells
+# you to run the launcher's unit tests with `cd ../microvm/launcher && python3 -m venv
+# .venv`, i.e. INSIDE the asset directory. Doing so changed the asset hash (a ~40 MB
+# virtualenv was being copied into the Lambda package), which is the exact
+# "a redeploy changes code nobody changed" failure this list exists to prevent.
 LAUNCHER_ASSET_EXCLUDES = (
     "requirements.txt",
     "requirements-dev.txt",
     "tests",
     ".coverage",
     ".pytest_cache",
+    ".venv",
+    "venv",
+    ".DS_Store",
     "__pycache__",
     "*.pyc",
 )
@@ -174,7 +183,16 @@ class _LocalPipBundling:
 _LAUNCHER_DOCKER_CLEANUP = " && ".join(
     [
         f"rm -rf /asset-output/{name}"
-        for name in ("requirements.txt", "requirements-dev.txt", "tests", ".coverage", ".pytest_cache")
+        for name in (
+            "requirements.txt",
+            "requirements-dev.txt",
+            "tests",
+            ".coverage",
+            ".pytest_cache",
+            ".venv",
+            "venv",
+            ".DS_Store",
+        )
     ]
     + [
         "find /asset-output -name '__pycache__' -type d -prune -exec rm -rf {} +",
