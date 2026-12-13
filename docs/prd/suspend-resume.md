@@ -50,8 +50,8 @@ emails working.
 
 **Non-goals** — **no teardown** of stacks, domains, DNS, certificates, secrets, tables, buckets or
 data · **no migration of secrets to another store** to save the $2.00 (the **$2.00/month residual for
-5 secrets is accepted** as the price of a one-action restart) · **no automatic email to subscribers**
-(whether to tell the 4 is an owner decision, §7 D2, hand-sent if at all) · no change to content logic,
+5 secrets is accepted** as the price of a one-action restart) · **no email to subscribers about the
+pause at all** (owner decision 2026-12-13, §7 D2 — not automatic, and not hand-sent either) · no change to content logic,
 skill, delivery contract, agent definition or email template · no new monitoring or re-platforming.
 
 ## 3. Users & use cases
@@ -173,11 +173,22 @@ skill, delivery contract, agent definition or email template · no new monitorin
 
 **Open decisions for the owner**
 
-- **D1 [DECISION NEEDED] — Delete the 12 superseded microVM image versions?** Saves ~$0.89/month,
-  **irreversible**; the current version is kept either way. *PM: yes, as a separate confirmed step
-  after suspend is validated — but declining costs almost nothing.*
-- **D2 [DECISION NEEDED] — Tell the 4 subscribers?** No automatic email either way. *PM: yes, one
-  hand-sent note — they subscribed to a daily brief and silence reads as breakage.*
+- **D1 [DECIDED — owner, 2026-12-13] — Delete the 12 superseded microVM image versions: YES.**
+  Versions 1.0–12.0 do not need to be kept; **13.0 stays**, because `resume` depends on it. The
+  tool's `prune-images` default is therefore `--keep 1` (was 2), it still refuses to delete
+  `latestActiveImageVersion` under any flag, it still requires its own typed confirmation on top of
+  `--execute`, and `suspend` still never calls it — the orchestrator runs it as its own step at
+  suspension time. Saves ~$0.89/month and is **irreversible**: afterwards there is no older version
+  to roll back to, so a lost 13.0 means a rebuild. That rebuild is possible and its input is
+  verified — the artifact bucket's `app.zip` (46,324 bytes, 2026-07-07 06:23:14 UTC, matching
+  13.0's `createdAt` to the second) and the current repo sources are **byte-identical across all 11
+  files** — but the image's pip/npm dependencies are unpinned, so a rebuild yields a functionally
+  equivalent **new** version that must be validated with `--test-run`, not a restored 13.0. Runbook:
+  `deploy/lifecycle/README.md` → "Rebuilding the microVM image".
+- **D2 [DECIDED — owner, 2026-12-13] — Tell the 4 subscribers: NO.** Subscribers are not notified
+  about the pause, by hand or otherwise. (The PM recommendation had been one hand-sent note; the
+  owner decided against it. Nothing in the build changes either way — there was never an automatic
+  email, and `/subscribe`'s paused page still tells a *would-be* subscriber the brief is paused.)
 - **D3 [DECISION NEEDED] — Should the WAF come back on resume at all?** $10.00/month, the largest
   line, protecting one webhook endpoint. **Default: yes, it returns.** *PM: keep the default and
   revisit WAF-vs-cost as its own question.*
@@ -193,10 +204,13 @@ skill, delivery contract, agent definition or email template · no new monitorin
    line (AC-1).
 4. **Owner go — suspend.** Only on explicit approval: record the pre-suspension `status`, run
    `suspend --apply`, verify AC-3 to AC-7.
-5. **Optional, separately confirmed:** image pruning (D1).
+5. **Image pruning (D1) — decided YES (owner, 2026-12-13), as its own step at suspension time:**
+   `prune-images --execute --confirm "delete image versions"` with the default `--keep 1`, leaving
+   only version 13.0. Never folded into `suspend`.
 6. **Verify** the first full suspended month's bill (AC-14) and that the archive is intact.
 
-**Success metrics.** Monthly project cost **~$2.07** (pruned) or **~$2.96** (unpruned) before tax,
+**Success metrics.** Monthly project cost **~$2.07** — the pruned figure, now that D1 is decided
+(the ~$2.96 unpruned figure applies only in the window between suspending and pruning) — before tax,
 zero Platform run cost · zero scheduled runs while suspended · the `briefs/` archive complete at 90+
 days · unsubscribe and feedback links working · and a resume that, when asked for, restores the
 pre-suspension `status` output with no code change.

@@ -15,6 +15,20 @@ from brief_lifecycle.plan import Plan
 # --- prune-images -----------------------------------------------------------------
 
 
+def test_the_default_keeps_only_the_latest_active_version(world, capsys):
+    """Owner decision 2026-12-13 (PRD D1): the 12 superseded versions do not need to be
+    kept. The default is 1 — 13.0, the version `resume` depends on."""
+    world.forbid_mutations()
+    plan = Plan(execute=False)
+    commands.prune_images(plan, make_aws(plan, world))  # no --keep given
+
+    assert commands.DEFAULT_IMAGE_VERSIONS_TO_KEEP == 1
+    assert world.microvms.mutating_calls == []
+    printed = capsys.readouterr().out
+    assert "Keeping (1): 13.0" in printed
+    assert "Deleting (12)" in printed
+
+
 def test_dry_run_deletes_nothing_and_says_it_is_irreversible(world, capsys):
     world.forbid_mutations()
     plan = Plan(execute=False)
@@ -31,7 +45,7 @@ def test_dry_run_deletes_nothing_and_says_it_is_irreversible(world, capsys):
 def test_execute_without_the_typed_confirmation_deletes_nothing(world):
     plan = Plan(execute=True)
     with pytest.raises(RuntimeError, match="delete image versions"):
-        commands.prune_images(plan, make_aws(plan, world), keep=2)
+        commands.prune_images(plan, make_aws(plan, world))
     assert world.microvms.mutating_calls == []
     assert len(world.image_versions) == 13
 
@@ -39,7 +53,7 @@ def test_execute_without_the_typed_confirmation_deletes_nothing(world):
 def test_a_wrong_confirmation_phrase_deletes_nothing(world):
     plan = Plan(execute=True)
     with pytest.raises(RuntimeError, match="delete image versions"):
-        commands.prune_images(plan, make_aws(plan, world), keep=2, confirmation="yes")
+        commands.prune_images(plan, make_aws(plan, world), confirmation="yes")
     assert world.microvms.mutating_calls == []
 
 
@@ -52,14 +66,22 @@ def test_the_typed_confirmation_prunes_down_to_keep(world):
     assert remaining == [12.0, 13.0]
 
 
-def test_the_latest_active_version_is_never_deleted_even_with_keep_1(world):
+def test_the_default_prune_leaves_exactly_the_latest_active_version(world):
     plan = Plan(execute=True)
-    commands.prune_images(
-        plan, make_aws(plan, world), keep=1, confirmation=commands.PRUNE_CONFIRMATION_PHRASE
-    )
+    commands.prune_images(plan, make_aws(plan, world), confirmation=commands.PRUNE_CONFIRMATION_PHRASE)
     remaining = [v["imageVersion"] for v in world.image_versions]
     assert remaining == ["13.0"]
     assert world.microvms.responses["get_microvm_image"]["latestActiveImageVersion"] == "13.0"
+
+
+def test_the_latest_active_version_is_never_deleted_even_if_keep_excluded_it(world):
+    """The guard is independent of --keep: even when the newest ACTIVE version is not the
+    latest active one (so `--keep` would slice it away), it survives."""
+    world.image_versions.append({"imageVersion": "14.0", "status": "ACTIVE", "state": "SUCCESSFUL"})
+    plan = Plan(execute=True)
+    commands.prune_images(plan, make_aws(plan, world), keep=1, confirmation=commands.PRUNE_CONFIRMATION_PHRASE)
+    remaining = sorted(v["imageVersion"] for v in world.image_versions)
+    assert remaining == ["13.0", "14.0"], "13.0 is latestActiveImageVersion and must survive"
 
 
 def test_keep_zero_is_rejected(world):

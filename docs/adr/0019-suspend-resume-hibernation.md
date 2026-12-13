@@ -205,6 +205,17 @@ the risk is. So `prune-images` is a separate command, never called by `suspend`,
 `--keep 2` (13.0 plus one predecessor), refusing to delete `latestActiveImageVersion` under any
 flag, and requiring its own typed confirmation **in addition** to `--execute`.
 
+**Amendment, 2026-12-13 (owner decision; PRD D1 decided YES).** The default is now **`--keep 1`**,
+not 2: the owner decided the 12 superseded versions (1.0–12.0) need not be kept, leaving only 13.0,
+the version `resume` depends on. Everything else in D8 stands — separate command, never called by
+`suspend`, never deletes `latestActiveImageVersion`, own typed confirmation. The "destroys every
+rollback target" consequence is therefore accepted rather than deferred, which this ADR's original
+text understated in one respect: the image *can* be rebuilt, and its input is verified intact — the
+artifact bucket's `app.zip` (2026-07-07 06:23:14 UTC, matching 13.0's `createdAt`) is byte-identical
+to the current repo sources across all 11 files — but its pip/npm dependencies are unpinned, so a
+rebuild produces a functionally equivalent **new** version requiring `--test-run` validation, not a
+restored 13.0. See `deploy/lifecycle/README.md` → "Rebuilding the microVM image".
+
 ### D9 — The tool runs on the operator's own least-privilege credentials, and never reads a secret value
 
 The tool needs: `sts:GetCallerIdentity`; `cloudformation:DescribeStacks` + `UpdateStack` (+

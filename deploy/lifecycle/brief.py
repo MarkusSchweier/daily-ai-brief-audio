@@ -7,7 +7,7 @@ docs/prd/suspend-resume.md).
     python3 brief.py suspend --execute
     python3 brief.py resume                  # dry run
     python3 brief.py resume --execute [--test-run | --confirm-webhook]
-    python3 brief.py prune-images --keep 2    # dry run; needs --execute AND --confirm
+    python3 brief.py prune-images             # dry run; keeps 13.0 only; needs --execute AND --confirm
 
 DRY RUN IS THE DEFAULT. Without `--execute` nothing is called that could change
 anything, anywhere -- not on AWS, not on the Anthropic Platform.
@@ -99,7 +99,16 @@ def build_parser() -> argparse.ArgumentParser:
         "prune-images", help="delete superseded microVM image versions (IRREVERSIBLE, never run by suspend)"
     )
     add_common(prune_parser, mutating=True)
-    prune_parser.add_argument("--keep", type=int, default=2, help="how many newest ACTIVE versions to keep (default 2)")
+    prune_parser.add_argument(
+        "--keep",
+        type=int,
+        default=commands.DEFAULT_IMAGE_VERSIONS_TO_KEEP,
+        help=(
+            f"how many newest ACTIVE versions to keep (default "
+            f"{commands.DEFAULT_IMAGE_VERSIONS_TO_KEEP} — the latest active version only, per the "
+            "owner's 2026-12-13 decision). The latest active version is never deleted."
+        ),
+    )
     prune_parser.add_argument(
         "--confirm",
         default=None,

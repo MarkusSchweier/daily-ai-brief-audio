@@ -47,9 +47,12 @@ def test_resume_flags():
     assert args.reenable_brief_expiry is False
 
 
-def test_prune_defaults_to_keeping_two_and_no_confirmation():
+def test_prune_defaults_to_keeping_only_the_latest_active_version():
+    """Owner decision 2026-12-13 (PRD D1): the 12 superseded versions are not kept, so the
+    default is 1, not the 2 ADR-0019 D8 was written with. The confirmation is still not
+    pre-supplied."""
     args = CLI.build_parser().parse_args(["prune-images"])
-    assert args.keep == 2
+    assert args.keep == 1
     assert args.confirm is None
 
 

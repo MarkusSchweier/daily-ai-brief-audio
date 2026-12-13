@@ -656,19 +656,26 @@ def run_resume_checks(
 PRUNE_CONFIRMATION_PHRASE = "delete image versions"
 
 
+#: Owner decision 2026-12-13 (PRD D1): the 12 superseded versions do not need to be kept,
+#: so the default is 1 -- the latest active version only, which is the one `resume`
+#: depends on. It was 2 (one predecessor as a rollback target) in ADR-0019 D8 as written.
+DEFAULT_IMAGE_VERSIONS_TO_KEEP = 1
+
+
 def prune_images(
     plan: Plan,
     aws: AwsOps,
     *,
-    keep: int = 2,
+    keep: int = DEFAULT_IMAGE_VERSIONS_TO_KEEP,
     confirmation: str | None = None,
 ) -> None:
     """Delete superseded microVM image versions (D8).
 
     Never called by `suspend`. Never deletes `latestActiveImageVersion`. Requires its own
     typed confirmation IN ADDITION to `--execute`, because this is the one step in the
-    whole design with no rollback: the image cannot be rebuilt without Docker, the build
-    role and a dependency set that is no longer pinned anywhere."""
+    whole design with no rollback: the image cannot be rebuilt without Docker and the
+    build role, and its pip/npm dependencies are not pinned, so a rebuild resolves
+    whatever is current rather than reproducing the deleted version."""
     aws.require_expected_account()
     summary = aws.image_summary()
     latest = summary.get("latestActiveImageVersion")
@@ -680,8 +687,11 @@ def prune_images(
     plan.say(f"Image {config.MICROVM_IMAGE_NAME}: {len(ordered)} ACTIVE version(s), latest active {latest}")
     plan.say(
         f"Each version costs about ${config.IMAGE_VERSION_SNAPSHOT_MONTHLY_USD:.2f}/month of snapshot storage. "
-        "Deleting them destroys every rollback target: the image cannot be rebuilt without Docker, the build "
-        "role and the original dependency set."
+        "Deleting them destroys every rollback target. The image CAN be rebuilt from the verified source "
+        "(the artifact bucket's app.zip and the repo are byte-identical), but it needs Docker and the build "
+        "role, and its pip/npm dependencies are unpinned — so a rebuild gives a functionally equivalent NEW "
+        "version that must be validated with --test-run, not the deleted one back. See "
+        "deploy/lifecycle/README.md -> 'Rebuilding the microVM image'."
     )
 
     if keep < 1:

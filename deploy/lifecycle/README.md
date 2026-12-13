@@ -72,7 +72,7 @@ export ANTHROPIC_API_KEY=$(cat ~/.anthropic-managed-agents/ant-api-key.txt)
 .venv/bin/python brief.py suspend --execute
 .venv/bin/python brief.py resume                 # DRY RUN
 .venv/bin/python brief.py resume --execute --test-run
-.venv/bin/python brief.py prune-images --keep 2  # DRY RUN; needs --execute AND --confirm
+.venv/bin/python brief.py prune-images            # DRY RUN; keeps 13.0 only; needs --execute AND --confirm
 ```
 
 **Dry run is the default.** Without `--execute` nothing is called that could change anything, on
@@ -194,7 +194,7 @@ Checked automatically by `resume` unless stated otherwise.
 | **Pinned Lambda dependencies** | `deploy/managed-agent/microvm/launcher/requirements.txt` and `deploy/delivery/functions/deliver/requirements.txt` are fully pinned to the deployed versions; a redeploy ships exactly those | Nothing to do to resume. Updating them is a normal reviewed change with its own test run |
 | **CDK bootstrap v32** | `aws cloudformation describe-stacks --stack-name CDKToolkit --query "Stacks[0].Parameters"` | Only matters if a resume needs a real `cdk deploy`; re-bootstrap first (`cdk bootstrap`) |
 | **ACM certificates** for `briefing.`/`feedback.mschweier.com` | `aws acm list-certificates --query "CertificateSummaryList[].{D:DomainName,S:Status}"` | They renew automatically **only** while their DNS validation records and the domain registration survive. **Domain or DNS lapse is the one failure this design cannot absorb** — keep the registration alive |
-| **microVM image 13.0** | `resume`'s check | The image cannot be rebuilt without Docker + the build role; see the fallback below. This is why `prune-images` is fenced off |
+| **microVM image 13.0** | `resume`'s check | Rebuild it — the verified source is in the artifact bucket and in the repo, but its pip/npm dependencies are unpinned, so you get a functionally equivalent new version, not 13.0 back. See "Rebuilding the microVM image" below |
 | **SES** | `aws sesv2 get-account --query ProductionAccessEnabled` (true, 50,000/day as of 2026-12-13) | Nothing — a pause does not affect it |
 
 ## Rollback, step by step
@@ -214,14 +214,11 @@ Only if the image or an identity is genuinely gone. In order:
 
 1. **Do not delete the RETAINed resources.** The tables, secrets and site buckets survive a stack
    delete and a later `cdk deploy` would collide with them.
-2. Rebuild the microVM image per `deploy/managed-agent/README.md` step 5 (Docker + the build role +
-   `create-microvm-image`). The pipeline code it bakes in is in git; its Python/Node dependencies
-   are **not pinned** (`pip install boto3`, `npm install` from `worker/package.json` with
-   `@anthropic-ai/sdk ^0.104.1`), and the versions actually inside image 13.0 cannot be read
-   without a shell into the image, which is a mutating action — so a rebuild resolves whatever is
-   current, and the rebuilt image must be validated with a `--test-run` before the schedule goes
-   back on. This is a known, accepted gap: pinning them would require a rebuild, which FR-10 keeps
-   out of suspend/resume.
+2. Rebuild the microVM image — see **"Rebuilding the microVM image"** above for the verified source
+   (the artifact bucket's `app.zip` and the repo are byte-identical), the procedure, and why the
+   result is a functionally equivalent new version rather than a restored 13.0. The unpinned
+   pip/npm dependencies are a known, accepted gap: pinning them would require a rebuild, which
+   FR-10 keeps out of suspend/resume.
 3. Re-register the webhook URL and repopulate the two Anthropic secrets (README step 2/4).
 4. Create a new scheduled deployment from `deploy/managed-agent/deployment.json` (deployments are
    immutable: POST a new one, archive the old) and update `_live_deployment_id`.
@@ -273,15 +270,55 @@ check the exact action name in the denial message rather than broadening the pol
 ## `prune-images` (irreversible, never part of suspend)
 
 All 13 ACTIVE versions cost ~$0.96/month together; pruning to one saves ~$0.89/month — about 7% of
-the idle bill — and destroys every rollback target. The money is not where the risk is.
+the idle bill.
+
+**Owner decision, 2026-12-13 (PRD D1): the 12 superseded versions (1.0–12.0) are not kept.**
+`--keep` therefore defaults to **1** — version 13.0, the one `resume` depends on. The latest active
+version is never deleted under any flag, the typed confirmation is still required on top of
+`--execute`, and `suspend` never calls this: it is its own step, run deliberately at suspension time.
 
 ```bash
-.venv/bin/python brief.py prune-images --keep 2                                    # dry run
-.venv/bin/python brief.py prune-images --keep 2 --execute --confirm "delete image versions"
+.venv/bin/python brief.py prune-images                                    # dry run, keeps 13.0 only
+.venv/bin/python brief.py prune-images --execute --confirm "delete image versions"
 ```
 
-`--keep` defaults to 2 (13.0 plus one predecessor), the latest active version is never deleted under
-any flag, and `suspend` never calls this.
+After pruning there is **no older image version to roll back to**. That is acceptable because the
+image can be rebuilt from source — see the next section for exactly what that takes and what it does
+*not* guarantee. Rebuilding is not something `resume` does, so after pruning, a corrupted or deleted
+13.0 turns a restart into the full-rebuild path below, not a one-command rollback.
+
+## Rebuilding the microVM image (after pruning, this is the only fallback)
+
+**Is the image source still available? Yes, twice over, and they agree.**
+
+- `s3://daily-brief-agent-image-artifacts-740353583786-us-east-1/app.zip` — 46,324 bytes, last
+  modified **2026-07-07 06:23:14 UTC** (08:23 Berlin), which matches image version **13.0**'s
+  `createdAt` of 08:23:15+02:00 to the second: this object **is** the input of the v13 build. The
+  bucket is versioned, so every earlier build's zip is still there too (13 versions, one per image
+  build).
+- The repo. Verified 2026-12-13 by downloading that object and hashing it: **all 11 files in it are
+  byte-identical to the current repo sources** — `microvm/Dockerfile`, `microvm/worker/package.json`,
+  `microvm/worker/worker.mjs`, the six `pipeline/*.py` files, and
+  `skills/daily-ai-brief/{SKILL.md,sources.md}`.
+
+So a rebuild has a correct, verified input. What it does **not** have is a reproducible build:
+
+- `Dockerfile` installs the pipeline's Python dependency with a bare `pip install boto3`, and the
+  worker with `npm install --omit=dev` against `@anthropic-ai/sdk ^0.104.1` and
+  `@aws-sdk/client-secrets-manager ^3.600.0`. **Those are unpinned**, and the versions actually
+  inside image 13.0 cannot be read without a shell into the image (a mutating action). A rebuild
+  therefore resolves whatever is current and produces a **functionally equivalent, not identical**
+  image — a new version number (14.0), not a restored 13.0.
+- It needs Docker, the build role (`daily-brief-agent-build-role`) and the artifact bucket, i.e. the
+  one thing the hibernation design otherwise never requires.
+
+**Procedure** (full detail in `deploy/managed-agent/README.md` step 5): stage `Dockerfile` +
+`worker/` + `skills/` + `pipeline/` into one directory, zip it, upload as `app.zip`, run
+`aws lambda-microvms create-microvm-image` with `--base-image-arn
+arn:aws:lambda:us-east-1:aws:microvm-image:al2023-1` and `--execution-role-arn` the build role, poll
+`get-microvm-image` until the new version is ACTIVE, then **validate with
+`brief.py resume --execute --test-run` before the schedule goes back on** — that run is what proves
+the freshly resolved dependencies actually work.
 
 ## Tests
 
