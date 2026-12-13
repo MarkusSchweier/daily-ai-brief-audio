@@ -278,3 +278,28 @@ def test_image_versions_are_listed_newest_last(world):
     versions = [item["imageVersion"] for item in aws.image_versions()]
     assert versions[-1] == "13.0"
     assert versions.index("9.0") < versions.index("10.0")
+
+
+# --- test hygiene: the committed record is not writable from a test -----------------
+
+
+def test_no_test_can_write_the_real_state_file(tmp_path):
+    """Regression: a suspend test without an explicit `state_path` wrote the repo's
+    committed `state/last-suspend.json` with fake data, and it got committed. The autouse
+    fixture in conftest.py redirects `config.STATE_FILE` for every test; this asserts the
+    redirect is actually in effect."""
+    assert "pytest-of-" in str(config.STATE_FILE), str(config.STATE_FILE)
+    assert "deploy/lifecycle/state/last-suspend.json" not in str(config.STATE_FILE)
+
+
+def test_a_suspend_without_an_explicit_path_writes_only_the_redirected_file(monkeypatch):
+    world = FakeAwsWorld()
+    plan = Plan(execute=True, out=io.StringIO())
+    aws = make_aws(plan, world)
+    platform = make_platform(plan, FakeHttpClient())
+    live = commands.gather(aws, platform, deployment_id=DEPLOYMENT_ID)
+
+    commands.suspend(plan, aws, platform, live, deployment_id=DEPLOYMENT_ID)
+
+    assert config.STATE_FILE.is_file()
+    assert not (Path(__file__).resolve().parent.parent / "state" / "last-suspend.json").exists()

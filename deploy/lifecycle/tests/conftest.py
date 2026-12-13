@@ -429,6 +429,18 @@ class FakeHttpClient:
 # --- pytest fixtures -----------------------------------------------------------------
 
 
+@pytest.fixture(autouse=True)
+def _never_touch_the_real_state_file(tmp_path, monkeypatch):
+    """Point `config.STATE_FILE` at a temp path for EVERY test.
+
+    A test that called `suspend(..., execute=True)` without an explicit `state_path`
+    silently wrote the repo's committed `state/last-suspend.json` with fake data (`depl_TEST`)
+    -- and it got committed. The record is operational state the owner relies on, so no
+    test may be able to write it, whether or not it remembers to pass a path."""
+    monkeypatch.setattr(config, "STATE_DIR", tmp_path / "state")
+    monkeypatch.setattr(config, "STATE_FILE", tmp_path / "state" / "last-suspend.json")
+
+
 @pytest.fixture
 def plan_dry(capsys) -> Plan:
     return Plan(execute=False)
